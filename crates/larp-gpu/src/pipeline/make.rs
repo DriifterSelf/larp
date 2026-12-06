@@ -644,11 +644,12 @@ fn quad_variant_waits() -> bool {
 }
 
 /// Records the earliest frame in which a pipeline missed its budgeted wait.
-/// Preserves the first recorded frame across concurrent recording threads via CAS
-/// so same-frame repeats take `SkipInFlight` while later frames still fall back
-/// to `DefaultPath` (#335).
+/// Uses `fetch_min` against the `u64::MAX` sentinel so out-of-order concurrent
+/// misses across an `ORIGIN` boundary converge monotonically to the minimum
+/// missed frame, ensuring same-frame repeats take `SkipInFlight` while later
+/// frames still fall back to `DefaultPath` (#335).
 fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
-    let _ = dropped_frame.compare_exchange(u64::MAX, frame, Ordering::AcqRel, Ordering::Acquire);
+    dropped_frame.fetch_min(frame, Ordering::AcqRel);
 }
 
 /// Evaluates [`budgeted_wait`] against a pipeline's `dropped_frame` atomic,
@@ -2915,9 +2916,9 @@ mod tests {
         assert_eq!(waited, 1);
         assert_eq!(fast.dropped_frame.load(Ordering::Acquire), u64::MAX);
 
-        // 2. First miss on frame 10 records `10`; concurrent/later CAS preserves `10`;
-        //    same-frame repeat returns `SkipInFlight` without re-waiting; next frame
-        //    escalates to `DefaultPath` (#335).
+        // 2. First miss on frame 10 records `10`; concurrent/later `fetch_min`
+        //    preserves `10`; same-frame repeat returns `SkipInFlight` without
+        //    re-waiting; next frame escalates to `DefaultPath` (#335).
         let slow = pending("vertex", "v_slow");
         let mut wait_calls = 0usize;
         assert_eq!(
@@ -2971,6 +2972,37 @@ mod tests {
             BudgetedWait::DefaultPath
         );
         assert_eq!(wait_calls, 1);
+    }
+
+    #[test]
+    fn out_of_order_budget_misses_preserve_earliest_frame() {
+        let b = Some(Duration::from_millis(8));
+        let p = pending("vertex", "v_race");
+
+        // Thread B finishes first at frame 11 across an `ORIGIN` boundary, then
+        // Thread A (which entered earlier at frame 10) finishes and records 10.
+        record_budget_miss(&p.dropped_frame, 11);
+        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 11);
+        record_budget_miss(&p.dropped_frame, 10);
+        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 10);
+
+        // A subsequent call on frame 11 must now observe `11 > 10` and escalate
+        // to `DefaultPath` (#335) rather than skipping an extra frame.
+        let mut wait_calls = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                &p.dropped_frame,
+                11,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(wait_calls, 0);
     }
 
     #[test]
