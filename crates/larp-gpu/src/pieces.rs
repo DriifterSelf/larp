@@ -1862,15 +1862,18 @@ mod tests {
 
         // 2. Concurrent writers racing make/replace/ended on colliding & non-colliding keys
         // while readers assert no live stationary key ever observes a zero bucket.
+        let start = Arc::new(std::sync::Barrier::new(8));
         let stop = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::new();
         for _ in 0..4 {
             let m = Arc::clone(&mirror);
             let st = stationary.clone();
+            let start = Arc::clone(&start);
             let stop = Arc::clone(&stop);
             readers.push(std::thread::spawn(move || {
+                start.wait();
                 let mut checks = 0u64;
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Acquire) || checks == 0 {
                     for &k in &st {
                         assert!(m.filter.may_contain(k), "observed zero bucket for live key {k:#x}");
                     }
@@ -1883,9 +1886,11 @@ mod tests {
         let mut writers = Vec::new();
         for tid in 0..4usize {
             let m = Arc::clone(&mirror);
+            let start = Arc::clone(&start);
             let c1 = colliders[tid * 2];
             let c2 = colliders[tid * 2 + 1];
             writers.push(std::thread::spawn(move || {
+                start.wait();
                 for i in 0..2_500u64 {
                     let extra = 0x8_0000_0000 + (tid << 20) + ((i as usize % 32) * 0x40);
                     m.make(c1, 0x1000 + i);
@@ -1904,7 +1909,7 @@ mod tests {
         for w in writers {
             w.join().unwrap();
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
         for r in readers {
             assert!(r.join().unwrap() > 0);
         }
@@ -2001,6 +2006,7 @@ mod tests {
             cand += 0x80;
         }
         let fresh_keys = Arc::new(fresh_keys);
+        let start = Arc::new(std::sync::Barrier::new(1 + 4 + 1));
         let published_count = Arc::new(AtomicUsize::new(0));
         let in_flight_key = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -2009,12 +2015,14 @@ mod tests {
         for _ in 0..4 {
             let t = Arc::clone(&table);
             let keys = Arc::clone(&fresh_keys);
+            let start = Arc::clone(&start);
             let pub_n = Arc::clone(&published_count);
             let inflight = Arc::clone(&in_flight_key);
             let st = Arc::clone(&stop);
             readers.push(std::thread::spawn(move || {
+                start.wait();
                 let mut checks = 0u64;
-                while !st.load(Ordering::Relaxed) {
+                while !st.load(Ordering::Acquire) || checks == 0 {
                     // Continuously probe the key currently being inserted for the first time.
                     let k_now = inflight.load(Ordering::Acquire);
                     if k_now != 0 {
@@ -2031,6 +2039,8 @@ mod tests {
                         );
                         assert_eq!(t.lookup_fast(k), Some(0x10_0000 + idx as u64));
                         checks += 1;
+                    } else {
+                        std::thread::yield_now();
                     }
                 }
                 checks
@@ -2042,13 +2052,16 @@ mod tests {
         // becomes visible in `by_object`, `may_contain` is already true.
         let observer = {
             let t = Arc::clone(&table);
+            let start = Arc::clone(&start);
             let inflight = Arc::clone(&in_flight_key);
             let st = Arc::clone(&stop);
             std::thread::spawn(move || {
+                start.wait();
                 let mut map_hits = 0u64;
-                while !st.load(Ordering::Relaxed) {
+                while !st.load(Ordering::Acquire) || map_hits == 0 {
                     let k = inflight.load(Ordering::Acquire);
                     if k == 0 {
+                        std::thread::yield_now();
                         continue;
                     }
                     if t.map.lock().unwrap().contains_key(&k) {
@@ -2063,18 +2076,22 @@ mod tests {
             })
         };
 
+        start.wait();
         for (idx, &k) in fresh_keys.iter().enumerate() {
             assert!(!table.filter.may_contain(k), "fresh key {k:#x} must start with zero bucket");
             in_flight_key.store(k, Ordering::Release);
             table.insert_first_or_replace(k, 0x10_0000 + idx as u64);
             published_count.store(idx + 1, Ordering::Release);
+            if idx % 256 == 0 {
+                std::thread::yield_now();
+            }
         }
 
         stop.store(true, Ordering::Release);
         for r in readers {
             assert!(r.join().unwrap() > 0);
         }
-        let _ = observer.join().unwrap();
+        assert!(observer.join().unwrap() > 0);
 
         // 3. Verify `ended_fast` never misses any freshly inserted key and leaves
         //    both map and filter buckets at exact zero.
