@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Whether this compute shader is one of the ray-tracing structure builder's
+    /// ([`of_builder`]), cached once on first pipeline creation.
+    builder: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                builder: OnceLock::new(),
             })
         })
         .clone()
@@ -135,6 +139,17 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Binding plan derived from this translated shader, initialized lazily
+    /// after any `shader_replace::apply` mutation and shared across pipelines.
+    plan: OnceLock<Arc<host::Plan>>,
+}
+
+impl Translated {
+    /// Returns the shared binding [`host::Plan`] for this shader, building it
+    /// once on first use (after any `shader_replace::apply` mutation).
+    pub(crate) fn plan(&self) -> Arc<host::Plan> {
+        Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self))))
+    }
 }
 
 impl Shader {
@@ -372,6 +387,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -380,6 +396,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        builder: OnceLock::new(),
     }))
 }
 
@@ -418,9 +435,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (stores, stores_by_address, stores_images) = classify_stores(&programs);
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -435,7 +450,16 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        plan: OnceLock::new(),
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -450,12 +474,14 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| larp_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    *shader.builder.get_or_init(|| {
+        let Ok(c) = Container::parse(&shader.container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| larp_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    })
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -463,67 +489,82 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+/// Single-pass classification of all three write properties across a container's
+/// console programs: `(stores, stores_by_address, stores_images)`.
+///
+/// Decodes each program's GFX10 bytecode once (instead of three separate full
+/// decodes), skips opcode-name lookup on encodings that can never store, and
+/// short-circuits as soon as all three flags are `true`.
+///
+/// - `stores`: buffer, typed-buffer, scalar-memory, flat or global store/atomic
+///   (excluding scratch), an indirect jump (`s_setpc_b64` / `s_swappc_b64`), or
+///   unknown/undecodable instructions.
+/// - `stores_by_address`: scalar-memory, flat or global store/atomic (excluding
+///   scratch), an indirect jump, or unknown/undecodable instructions.
+/// - `stores_images`: image (`Mimg`) store/atomic, or unknown/undecodable
+///   instructions.
+fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool) {
+    if programs.is_empty() {
+        return (true, true, true);
+    }
+    let (mut buf_stores, mut addr_stores, mut img_stores) = (false, false, false);
+    for program in programs {
+        let (b, a, im) = classify_program_stores(&program.code);
+        buf_stores |= b;
+        addr_stores |= a;
+        img_stores |= im;
+        if buf_stores && addr_stores && img_stores {
+            break;
         }
-    })
+    }
+    (buf_stores, addr_stores, img_stores)
 }
 
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
+fn classify_program_stores(code: &[u8]) -> (bool, bool, bool) {
     use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
+    let Ok(decoded) = decode(code) else {
+        return (true, true, true);
     };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
+    let (mut buf_stores, mut addr_stores, mut img_stores) = (false, false, false);
+    for i in &decoded {
         match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            Encoding::Smem | Encoding::Flat | Encoding::Global if !addr_stores => {
+                let writes = i.name().is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                });
+                if writes {
+                    buf_stores = true;
+                    addr_stores = true;
+                }
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Mubuf | Encoding::Mtbuf if !buf_stores => {
+                let writes = i.name().is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                });
+                if writes {
+                    buf_stores = true;
+                }
+            }
+            Encoding::Sop1 if !addr_stores => {
+                let indirect = i.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
+                if indirect {
+                    buf_stores = true;
+                    addr_stores = true;
+                }
+            }
+            Encoding::Mimg if !img_stores => {
+                let writes = i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"));
+                if writes {
+                    img_stores = true;
+                }
+            }
+            _ => {}
         }
-    })
+        if buf_stores && addr_stores && img_stores {
+            break;
+        }
+    }
+    (buf_stores, addr_stores, img_stores)
 }
 
 #[repr(C)]
@@ -1089,7 +1130,12 @@ pub(crate) fn live_quads_report() {
 
 #[cfg(test)]
 mod stream_tests {
-    use super::{subobject_data_size, subobject_end};
+    use std::sync::{Arc, OnceLock};
+
+    use super::{
+        Translated, blobs, classify_program_stores, classify_stores, host, subobject_data_size,
+        subobject_end,
+    };
 
     #[test]
     fn stream_subobject_bounds_allow_only_missing_final_padding() {
@@ -1119,5 +1165,359 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn reference_three_pass(code: &[u8]) -> (bool, bool, bool) {
+        use larp_shader::gfx10::{Encoding, decode};
+        let stores = decode(code).map_or(true, |decoded| {
+            decoded.iter().any(|i| {
+                let name = i.name();
+                match i.encoding {
+                    Encoding::Mubuf
+                    | Encoding::Mtbuf
+                    | Encoding::Smem
+                    | Encoding::Flat
+                    | Encoding::Global => name.is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    }),
+                    Encoding::Sop1 => {
+                        name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                    }
+                    _ => false,
+                }
+            })
+        });
+        let stores_by_address = decode(code).map_or(true, |decoded| {
+            decoded.iter().any(|i| {
+                let name = i.name();
+                match i.encoding {
+                    Encoding::Smem | Encoding::Flat | Encoding::Global => name.is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    }),
+                    Encoding::Sop1 => {
+                        name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                    }
+                    _ => false,
+                }
+            })
+        });
+        let stores_images = decode(code).map_or(true, |decoded| {
+            decoded.iter().any(|i| {
+                matches!(i.encoding, Encoding::Mimg)
+                    && i.name()
+                        .is_none_or(|n| n.contains("store") || n.contains("atomic"))
+            })
+        });
+        (stores, stores_by_address, stores_images)
+    }
+
+    #[test]
+    fn classify_program_stores_matches_three_pass_reference() {
+        const END: u32 = 0xBF81_0000; // s_endpgm
+        const V_ADD_F32: u32 = 3 << 25; // VOP2 op 3
+        const S_MOV_B32: u32 = (0x17D << 23) | (3 << 8);
+        const S_SETPC_B64: u32 = (0x17D << 23) | (0x20 << 8);
+        const S_SWAPPC_B64: u32 = (0x17D << 23) | (0x21 << 8);
+        const S_LOAD_DWORD: [u32; 2] = [0x3D << 26, 0];
+        const S_STORE_DWORD: [u32; 2] = [(0x3D << 26) | (0x10 << 18), 0];
+        const S_SCRATCH_STORE: [u32; 2] = [(0x3D << 26) | (0x15 << 18), 0];
+        const BUF_LOAD: [u32; 2] = [(0x38 << 26) | (0x0C << 18), 0];
+        const BUF_STORE: [u32; 2] = [(0x38 << 26) | (0x1C << 18), 0];
+        const TBUF_LOAD: [u32; 2] = [0x3A << 26, 0];
+        const TBUF_STORE: [u32; 2] = [(0x3A << 26) | (0x04 << 16), 0];
+        const GLOBAL_LOAD: [u32; 2] = [(0x37 << 26) | (0x0C << 18) | (2 << 14), 0];
+        const GLOBAL_STORE: [u32; 2] = [(0x37 << 26) | (0x1C << 18) | (2 << 14), 0];
+        const SCRATCH_STORE: [u32; 2] = [(0x37 << 26) | (0x1C << 18) | (1 << 14), 0];
+        const IMG_LOAD: [u32; 2] = [0x3C << 26, 0];
+        const IMG_STORE: [u32; 2] = [(0x3C << 26) | (0x08 << 18), 0];
+        const IMG_ATOMIC: [u32; 2] = [(0x3C << 26) | (0x11 << 18), 0];
+        const UNKNOWN_MUBUF: [u32; 2] = [(0x38 << 26) | (0x7F << 18), 0];
+
+        let cases: &[(&str, Vec<u32>, (bool, bool, bool))] = &[
+            ("pure valu/salu", vec![V_ADD_F32, S_MOV_B32, END], (false, false, false)),
+            (
+                "loads and scratch stores only",
+                vec![
+                    S_LOAD_DWORD[0], S_LOAD_DWORD[1],
+                    S_SCRATCH_STORE[0], S_SCRATCH_STORE[1],
+                    BUF_LOAD[0], BUF_LOAD[1],
+                    TBUF_LOAD[0], TBUF_LOAD[1],
+                    GLOBAL_LOAD[0], GLOBAL_LOAD[1],
+                    SCRATCH_STORE[0], SCRATCH_STORE[1],
+                    IMG_LOAD[0], IMG_LOAD[1],
+                    END,
+                ],
+                (false, false, false),
+            ),
+            ("mubuf store", vec![V_ADD_F32, BUF_STORE[0], BUF_STORE[1], END], (true, false, false)),
+            ("mtbuf store", vec![TBUF_STORE[0], TBUF_STORE[1], END], (true, false, false)),
+            ("smem store", vec![S_STORE_DWORD[0], S_STORE_DWORD[1], END], (true, true, false)),
+            ("global store", vec![GLOBAL_STORE[0], GLOBAL_STORE[1], END], (true, true, false)),
+            ("indirect s_setpc_b64", vec![S_SETPC_B64, END], (true, true, false)),
+            ("indirect s_swappc_b64", vec![S_SWAPPC_B64, END], (true, true, false)),
+            ("mimg store", vec![IMG_STORE[0], IMG_STORE[1], END], (false, false, true)),
+            ("mimg atomic", vec![IMG_ATOMIC[0], IMG_ATOMIC[1], END], (false, false, true)),
+            (
+                "mubuf + mimg store",
+                vec![BUF_STORE[0], BUF_STORE[1], IMG_STORE[0], IMG_STORE[1], END],
+                (true, false, true),
+            ),
+            (
+                "global + mimg store (early break)",
+                vec![GLOBAL_STORE[0], GLOBAL_STORE[1], IMG_STORE[0], IMG_STORE[1], V_ADD_F32, END],
+                (true, true, true),
+            ),
+            (
+                "unknown mubuf opcode is conservative",
+                vec![UNKNOWN_MUBUF[0], UNKNOWN_MUBUF[1], END],
+                (true, false, false),
+            ),
+        ];
+
+        for (label, words, expected) in cases {
+            let bytes = words_to_bytes(words);
+            let got = classify_program_stores(&bytes);
+            let ref_got = reference_three_pass(&bytes);
+            assert_eq!(got, *expected, "unexpected classification for {label}");
+            assert_eq!(got, ref_got, "mismatch vs 3-pass reference for {label}");
+        }
+
+        // Truncated / undecodable bytecode must conservatively return all-true.
+        let truncated = &[0xFFu8, 0xFF];
+        assert_eq!(classify_program_stores(truncated), (true, true, true));
+        assert_eq!(classify_program_stores(truncated), reference_three_pass(truncated));
+
+        // Empty program list must conservatively return all-true.
+        assert_eq!(classify_stores(&[]), (true, true, true));
+    }
+
+    #[test]
+    fn translated_plan_is_built_once_and_shared() {
+        use larp_shader::emit::{HostShader, SLOT_MEMORY, SLOT_TABLES, UserData};
+        use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
+
+        let translated = Translated {
+            host: HostShader {
+                stage: HwStage::Ps,
+                dxil: vec![0x44, 0x58, 0x42, 0x43],
+                user_data: vec![
+                    UserData { index: 0, slot: 2, root: RootType::Table, dword: 0 },
+                    UserData { index: 1, slot: 5, root: RootType::Table, dword: 0 },
+                ],
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: vec![SLOT_TABLES, SLOT_MEMORY],
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: vec![(2, 16), (2, 8)],
+                half_accesses: 2,
+                constant_reads: Vec::new(),
+                slot_views: vec![(2, 4), (5, larp_shader::emit::EVERY_ENTRY)],
+                lds_meetings: [0; 2],
+            },
+            used: vec![
+                UsedResource {
+                    root: RootType::Table,
+                    slot: 2,
+                    table_offset_dwords: 16,
+                    kind: ResourceType::Srv,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                },
+                UsedResource {
+                    root: RootType::Table,
+                    slot: 5,
+                    table_offset_dwords: 0,
+                    kind: ResourceType::Uav,
+                    lower_bound: 0,
+                    stride: 16,
+                    dwords: 4,
+                    user_data: 1,
+                },
+            ],
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            plan: OnceLock::new(),
+        };
+
+        let p1 = translated.plan();
+        let p2 = translated.plan();
+        assert!(Arc::ptr_eq(&p1, &p2), "plan() must reuse a single shared Arc<Plan>");
+        let direct = host::Plan::of(&translated);
+        assert_eq!(p1.lists, direct.lists);
+        assert_eq!(p1.memory, direct.memory);
+        assert_eq!(p1.structures, direct.structures);
+        assert_eq!(p1.tables.len(), direct.tables.len());
+        assert_eq!(p1.tables[0].halves, direct.tables[0].halves);
+        assert_eq!(p1.tables[1].every_slot, direct.tables[1].every_slot);
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn benchmark_pipeline_warm_startup_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        use larp_shader::emit::{HostShader, SLOT_MEMORY, SLOT_TABLES, UserData};
+        use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
+
+        // 1) Store classification: 300 realistic ~2,000-inst GFX10 programs
+        //    (85% VALU/SALU + buffer/image loads, no stores -> full scan).
+        const END: u32 = 0xBF81_0000;
+        const V_ADD_F32: u32 = 3 << 25;
+        const S_MOV_B32: u32 = (0x17D << 23) | (3 << 8);
+        const BUF_LOAD: [u32; 2] = [(0x38 << 26) | (0x0C << 18), 0];
+        const IMG_LOAD: [u32; 2] = [0x3C << 26, 0];
+
+        let mut words = Vec::with_capacity(2_200);
+        for i in 0..1_800u32 {
+            match i % 10 {
+                0 => words.extend_from_slice(&BUF_LOAD),
+                5 => words.extend_from_slice(&IMG_LOAD),
+                2 | 7 => words.push(S_MOV_B32 | (i & 0x3F)),
+                _ => words.push(V_ADD_F32 | ((i & 0x3F) << 17) | ((i & 0x3F) << 9) | (i & 0x3F)),
+            }
+        }
+        words.push(END);
+        let prog = words_to_bytes(&words);
+        let n_progs = 300usize;
+
+        let t0 = Instant::now();
+        let mut old_acc = 0usize;
+        for _ in 0..n_progs {
+            let (a, b, c) = reference_three_pass(black_box(&prog));
+            old_acc += usize::from(a) + usize::from(b) + usize::from(c);
+        }
+        let old_cls = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut new_acc = 0usize;
+        for _ in 0..n_progs {
+            let (a, b, c) = classify_program_stores(black_box(&prog));
+            new_acc += usize::from(a) + usize::from(b) + usize::from(c);
+        }
+        let new_cls = t1.elapsed();
+        assert_eq!(old_acc, new_acc);
+
+        // 2) Plan::of rebuilt per pipeline vs cached Arc<Plan> reuse (20,000 stages)
+        let mut used = Vec::new();
+        for s in 0..4u8 {
+            for k in 0..12u32 {
+                used.push(UsedResource {
+                    root: RootType::Table,
+                    slot: s,
+                    table_offset_dwords: k * 8,
+                    kind: ResourceType::Srv,
+                    lower_bound: k,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: s,
+                });
+            }
+        }
+        let translated = Translated {
+            host: HostShader {
+                stage: HwStage::Ps,
+                dxil: vec![0x5Au8; 128 * 1024],
+                user_data: (0..4u8)
+                    .map(|s| UserData { index: u32::from(s), slot: s, root: RootType::Table, dword: 0 })
+                    .collect(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: vec![SLOT_TABLES, SLOT_MEMORY],
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: vec![(0, 8), (0, 24), (1, 16), (2, 32)],
+                half_accesses: 4,
+                constant_reads: Vec::new(),
+                slot_views: vec![(0, 1), (0, 7), (1, 3), (3, 10)],
+                lds_meetings: [0; 2],
+            },
+            used,
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            plan: OnceLock::new(),
+        };
+        let n_plans = 20_000usize;
+        let t2 = Instant::now();
+        let mut old_plan_sum = 0usize;
+        for _ in 0..n_plans {
+            let p = host::Plan::of(black_box(&translated));
+            old_plan_sum += p.tables.len();
+        }
+        let old_plan = t2.elapsed();
+
+        let _ = translated.plan(); // warm once per unique shader
+        let t3 = Instant::now();
+        let mut new_plan_sum = 0usize;
+        for _ in 0..n_plans {
+            let p = black_box(&translated).plan();
+            new_plan_sum += p.tables.len();
+        }
+        let new_plan = t3.elapsed();
+        assert_eq!(old_plan_sum, new_plan_sum);
+
+        // 3) blobs::name hashing: Vec::to_vec() copy vs zero-copy slice (4,000 × 2 × 128 KiB = 1 GiB)
+        let root_blob = vec![0x33u8; 256];
+        let vs = vec![0xAAu8; 128 * 1024];
+        let ps = vec![0xBBu8; 128 * 1024];
+        let state = "depth true write 1 func 4; cull 3; blend false";
+        let n_hashes = 4_000usize;
+
+        let t4 = Instant::now();
+        let mut old_hash_acc = 0usize;
+        for _ in 0..n_hashes {
+            let v = black_box(&vs).to_vec();
+            let p = black_box(&ps).to_vec();
+            let name = blobs::name("graphics", &root_blob, &[&v, &p], state);
+            old_hash_acc += name.len();
+        }
+        let old_hash = t4.elapsed();
+
+        let t5 = Instant::now();
+        let mut new_hash_acc = 0usize;
+        for _ in 0..n_hashes {
+            let name = blobs::name("graphics", &root_blob, &[black_box(&vs), black_box(&ps)], state);
+            new_hash_acc += name.len();
+        }
+        let new_hash = t5.elapsed();
+        assert_eq!(old_hash_acc, new_hash_acc);
+
+        println!(
+            "classify_stores ({n_progs} x 1800 insts): old={:.2}ms new={:.2}ms ({:.2}x)",
+            old_cls.as_secs_f64() * 1e3,
+            new_cls.as_secs_f64() * 1e3,
+            old_cls.as_secs_f64() / new_cls.as_secs_f64()
+        );
+        println!(
+            "plan reuse ({n_plans} stages): old={:.2}ms new={:.2}ms ({:.2}x)",
+            old_plan.as_secs_f64() * 1e3,
+            new_plan.as_secs_f64() * 1e3,
+            old_plan.as_secs_f64() / new_plan.as_secs_f64()
+        );
+        println!(
+            "blobs::name ({n_hashes} x 256 KiB): old={:.2}ms new={:.2}ms ({:.2}x)",
+            old_hash.as_secs_f64() * 1e3,
+            new_hash.as_secs_f64() * 1e3,
+            old_hash.as_secs_f64() / new_hash.as_secs_f64()
+        );
     }
 }

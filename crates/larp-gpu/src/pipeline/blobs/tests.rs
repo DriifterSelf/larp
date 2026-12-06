@@ -519,3 +519,32 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn skip_if_on_disk_sets_passed_over_only_when_warming_and_present() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+
+    // Absent entry: never skipped, even while warming.
+    let (skipped, passed) = unless_on_disk(true, || skip_if_on_disk_in(Some(&store), PSO));
+    assert!(!skipped);
+    assert!(!passed);
+
+    // Populate entry on disk.
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false);
+
+    // Not warming (a draw requested it): must not skip.
+    let (skipped, passed) = unless_on_disk(false, || skip_if_on_disk_in(Some(&store), PSO));
+    assert!(!skipped);
+    assert!(!passed);
+
+    // Warming with entry present: skips early before root signature / PSO build,
+    // records LAST_NAME for the warm manifest, and leaves PASSED_OVER to `make`.
+    let _ = take_last_name();
+    let before = PASSED_OVER.load(Relaxed);
+    let (skipped, passed) = unless_on_disk(true, || skip_if_on_disk_in(Some(&store), PSO));
+    assert!(skipped);
+    assert!(passed);
+    assert_eq!(take_last_name().as_deref(), Some(PSO));
+    assert_eq!(PASSED_OVER.load(Relaxed), before);
+}
