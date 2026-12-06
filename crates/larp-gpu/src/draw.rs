@@ -2280,13 +2280,19 @@ impl State {
 
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
-    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+    fn cache_topology(&mut self, topology: u32) -> bool {
         if self.topology_set && self.topology == topology {
-            return;
+            return false;
         }
         self.topology = topology;
         self.topology_set = true;
-        emit_topology(list, topology);
+        true
+    }
+
+    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.cache_topology(topology) {
+            emit_topology(list, topology);
+        }
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2613,50 +2619,80 @@ impl State {
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
-    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    fn cache_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) -> bool {
         if !self.viewports.is_empty() && viewports_eq(&self.viewports, viewports) {
-            return;
+            return false;
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        crate::draw::viewports(list, viewports);
+        true
     }
 
-    pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if self.cache_viewports(viewports) {
+            crate::draw::viewports(list, viewports);
+        }
+    }
+
+    fn cache_scissors(&mut self, rects: &[RECT]) -> bool {
         if !self.scissors.is_empty() && rects_eq(&self.scissors, rects) {
-            return;
+            return false;
         }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
-        crate::draw::scissors(list, rects);
+        true
     }
 
-    pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+    pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.cache_scissors(rects) {
+            crate::draw::scissors(list, rects);
+        }
+    }
+
+    fn cache_blend_factor(&mut self, factor: Option<&[f32; 4]>) -> bool {
         if let (Some(prev), Some(next)) = (self.blend, factor)
             && f32_array_eq(&prev, next)
         {
-            return;
+            return false;
         }
         self.blend = factor.copied();
-        crate::draw::blend_factor(list, factor);
+        true
+    }
+
+    pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if self.cache_blend_factor(factor) {
+            crate::draw::blend_factor(list, factor);
+        }
+    }
+
+    fn cache_stencil_ref(&mut self, reference: u32) -> bool {
+        if self.stencil == Some(reference) {
+            return false;
+        }
+        self.stencil = Some(reference);
+        true
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        if self.stencil == Some(reference) {
-            return;
+        if self.cache_stencil_ref(reference) {
+            crate::draw::stencil_ref(list, reference);
         }
-        self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
     }
 
-    pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+    fn cache_depth_bounds(&mut self, min: f32, max: f32) -> bool {
         if let Some(prev) = self.depth_bounds
             && f32_array_eq(&prev, &[min, max])
         {
-            return;
+            return false;
         }
         self.depth_bounds = Some([min, max]);
-        crate::draw::depth_bounds(list, min, max);
+        true
+    }
+
+    pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if self.cache_depth_bounds(min, max) {
+            crate::draw::depth_bounds(list, min, max);
+        }
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2694,15 +2730,45 @@ impl State {
 
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
-    fn set_again(&mut self, list: &HostList) {
+    fn reset_host_bindings_for_replay(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+    }
+
+    fn replay_fixed_state(
+        &self,
+        mut on_topology: impl FnMut(u32),
+        mut on_viewports: impl FnMut(&[D3D12_VIEWPORT]),
+        mut on_scissors: impl FnMut(&[RECT]),
+        mut on_blend: impl FnMut(Option<&[f32; 4]>),
+        mut on_stencil: impl FnMut(u32),
+        mut on_depth_bounds: impl FnMut(f32, f32),
+    ) {
         if self.topology_set {
-            emit_topology(list, self.topology);
+            on_topology(self.topology);
         }
+        if !self.viewports.is_empty() {
+            on_viewports(&self.viewports);
+        }
+        if !self.scissors.is_empty() {
+            on_scissors(&self.scissors);
+        }
+        if let Some(factor) = self.blend {
+            on_blend(Some(&factor));
+        }
+        if let Some(reference) = self.stencil {
+            on_stencil(reference);
+        }
+        if let Some([min, max]) = self.depth_bounds {
+            on_depth_bounds(min, max);
+        }
+    }
+
+    fn set_again(&mut self, list: &HostList) {
+        self.reset_host_bindings_for_replay();
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -2711,21 +2777,14 @@ impl State {
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
-        if !self.viewports.is_empty() {
-            crate::draw::viewports(list, &self.viewports);
-        }
-        if !self.scissors.is_empty() {
-            crate::draw::scissors(list, &self.scissors);
-        }
-        if let Some(factor) = self.blend {
-            crate::draw::blend_factor(list, Some(&factor));
-        }
-        if let Some(reference) = self.stencil {
-            crate::draw::stencil_ref(list, reference);
-        }
-        if let Some([min, max]) = self.depth_bounds {
-            crate::draw::depth_bounds(list, min, max);
-        }
+        self.replay_fixed_state(
+            |topology| emit_topology(list, topology),
+            |viewports| crate::draw::viewports(list, viewports),
+            |rects| crate::draw::scissors(list, rects),
+            |factor| crate::draw::blend_factor(list, factor),
+            |reference| crate::draw::stencil_ref(list, reference),
+            |min, max| crate::draw::depth_bounds(list, min, max),
+        );
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -7578,6 +7637,132 @@ mod fixed_state_tests {
         let mut diff_depth = vp;
         diff_depth.MaxDepth = 0.5;
         assert!(!viewports_eq(&[vp], &[diff_depth]));
+    }
+
+    #[test]
+    fn empty_viewport_and_scissor_updates_are_never_suppressed() {
+        let mut state = State::default();
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rect = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+
+        // Empty cache + empty update must always emit (not suppressed).
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[]));
+
+        // Non-empty update emits once, then deduplicates.
+        assert!(state.cache_viewports(&[vp]));
+        assert!(!state.cache_viewports(&[vp]));
+        assert!(state.cache_scissors(&[rect]));
+        assert!(!state.cache_scissors(&[rect]));
+
+        // Bitwise difference (-0.0 vs +0.0) must emit.
+        let mut neg_vp = vp;
+        neg_vp.TopLeftX = -0.0;
+        assert!(state.cache_viewports(&[neg_vp]));
+        assert!(!state.cache_viewports(&[neg_vp]));
+
+        // Explicit empty update after non-empty must emit, clear cache, and let next non-empty emit.
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[vp]));
+
+        assert!(state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[rect]));
+    }
+
+    #[test]
+    fn replay_after_pipeline_switch_and_reset_reemits_cached_fixed_state() {
+        let mut state = State::default();
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rect = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let blend = [1.0, 0.5, 0.25, 1.0];
+
+        assert!(state.cache_topology(4));
+        assert!(!state.cache_topology(4));
+        assert!(state.cache_viewports(&[vp]));
+        assert!(!state.cache_viewports(&[vp]));
+        assert!(state.cache_scissors(&[rect]));
+        assert!(!state.cache_scissors(&[rect]));
+        assert!(state.cache_blend_factor(Some(&blend)));
+        assert!(!state.cache_blend_factor(Some(&blend)));
+        assert!(state.cache_stencil_ref(0x7F));
+        assert!(!state.cache_stencil_ref(0x7F));
+        assert!(state.cache_depth_bounds(0.1, 0.9));
+        assert!(!state.cache_depth_bounds(0.1, 0.9));
+
+        // Switch pipeline (like State::set_pipeline) and simulate a fresh HostList replay.
+        state.set_pipeline(0xDEAD_BEEF as crate::object::This);
+        state.host_pipeline = 0xCAFE;
+        state.reset_host_bindings_for_replay();
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.host_roots, [0; 2]);
+        assert_eq!(state.host_heaps, [0; 2]);
+
+        let mut replayed_topology = Vec::new();
+        let mut replayed_vps = 0usize;
+        let mut replayed_rects = 0usize;
+        let mut replayed_blends = Vec::new();
+        let mut replayed_stencil = Vec::new();
+        let mut replayed_depth = Vec::new();
+
+        state.replay_fixed_state(
+            |t| replayed_topology.push(t),
+            |v| replayed_vps += v.len(),
+            |r| replayed_rects += r.len(),
+            |b| replayed_blends.push(b.copied()),
+            |s| replayed_stencil.push(s),
+            |min, max| replayed_depth.push([min, max]),
+        );
+
+        assert_eq!(replayed_topology, vec![4]);
+        assert_eq!(replayed_vps, 1);
+        assert_eq!(replayed_rects, 1);
+        assert_eq!(replayed_blends, vec![Some(blend)]);
+        assert_eq!(replayed_stencil, vec![0x7F]);
+        assert_eq!(replayed_depth, vec![[0.1, 0.9]]);
+
+        // Subsequent identical sets after replay still deduplicate.
+        assert!(!state.cache_topology(4));
+        assert!(!state.cache_viewports(&[vp]));
+        assert!(!state.cache_scissors(&[rect]));
+        assert!(!state.cache_blend_factor(Some(&blend)));
+        assert!(!state.cache_stencil_ref(0x7F));
+        assert!(!state.cache_depth_bounds(0.1, 0.9));
+
+        // Clearing viewports/scissors means replay must NOT emit empty slices.
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_scissors(&[]));
+        let mut empty_vps = 0usize;
+        let mut empty_rects = 0usize;
+        state.replay_fixed_state(|_| {}, |_| empty_vps += 1, |_| empty_rects += 1, |_| {}, |_| {}, |_, _| {});
+        assert_eq!(empty_vps, 0);
+        assert_eq!(empty_rects, 0);
+
+        // State::clear() (on list reset) invalidates every fixed-function cache entry.
+        state.clear();
+        assert!(state.cache_topology(4));
+        assert!(state.cache_viewports(&[vp]));
+        assert!(state.cache_scissors(&[rect]));
+        assert!(state.cache_blend_factor(Some(&blend)));
+        assert!(state.cache_stencil_ref(0x7F));
+        assert!(state.cache_depth_bounds(0.1, 0.9));
     }
 }
 
