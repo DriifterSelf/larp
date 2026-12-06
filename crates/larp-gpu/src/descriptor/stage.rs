@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1051,7 +1051,7 @@ pub(crate) fn left(start: u64, end: u64) {
 /// once.
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1066,7 +1066,7 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
 }
 
 /// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
+fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
     let mut h = KeyHasher::default();
     h.write_u64(key);
     &SHARED[(h.finish() >> 40) as usize % SHARDS]
@@ -1663,7 +1663,16 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
     let now = now();
-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let shared = shard(key).read().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key))
+            && !found.met.load(Acquire)
+        {
+            touch(&found.used, now);
+            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+        }
+    }
+    let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
@@ -2172,7 +2181,7 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
@@ -2433,7 +2442,7 @@ pub(crate) fn line(frames: f64) {
         let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
         let mut in_pieces = 0u32;
         for shared in &SHARED {
-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 views.extend(shared.values().map(|k| {
                     let texture = super::host::is_texture_view(&k.view);
                     let unordered = matches!(k.view, View::Placed(true, ..));
@@ -2465,7 +2474,7 @@ pub(crate) fn line(frames: f64) {
     let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let placed: usize =
-        SHARED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+        SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
         (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
     });
