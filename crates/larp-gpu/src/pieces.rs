@@ -358,12 +358,12 @@ impl ObjectFilter {
 
     #[inline]
     fn inc(&self, object: usize) {
-        self.counts[Self::bucket(object)].fetch_add(1, Ordering::Release);
+        self.counts[Self::bucket(object)].fetch_add(1, Ordering::AcqRel);
     }
 
     #[inline]
     fn dec(&self, object: usize) {
-        let prev = self.counts[Self::bucket(object)].fetch_sub(1, Ordering::Release);
+        let prev = self.counts[Self::bucket(object)].fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0);
     }
 
@@ -877,8 +877,17 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
-        if s.by_object.insert(object, address).is_none() {
-            OBJECT_FILTER.inc(object);
+        // Increment the conservative filter *before* publishing a genuinely
+        // new key into `by_object` so lock-free `may_contain` readers can
+        // never observe 0 once the map entry exists.
+        match s.by_object.entry(object) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.insert(address);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                OBJECT_FILTER.inc(object);
+                e.insert(address);
+            }
         }
         (address, id)
     };
@@ -1790,8 +1799,14 @@ mod tests {
                 if m.remove(&object).is_some() {
                     self.filter.dec(object);
                 }
-                if m.insert(object, address).is_none() {
-                    self.filter.inc(object);
+                match m.entry(object) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        e.insert(address);
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        self.filter.inc(object);
+                        e.insert(address);
+                    }
                 }
             }
 
@@ -1901,6 +1916,176 @@ mod tests {
         }
         assert!(mirror.map.lock().unwrap().is_empty());
         assert!(mirror.filter.counts.iter().all(|c| c.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn object_filter_first_insert_never_returns_false_once_visible() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        // Races first-time insertion of previously absent keys (starting from
+        // bucket count == 0) against lock-free `may_contain` / negative-fast-path
+        // readers (`alias_source` / `ended`). Proves `may_contain` never returns
+        // false once the map entry exists or becomes visible.
+        struct Table {
+            map: Mutex<crate::host::FastMap<usize, u64>>,
+            filter: ObjectFilter,
+        }
+
+        impl Table {
+            fn insert_first_or_replace(&self, object: usize, address: u64) {
+                let mut m = self.map.lock().unwrap();
+                match m.entry(object) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        e.insert(address);
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        self.filter.inc(object);
+                        // Filter must already be conservative before the map entry exists.
+                        debug_assert!(self.filter.may_contain(object));
+                        e.insert(address);
+                    }
+                }
+            }
+
+            fn lookup_fast(&self, object: usize) -> Option<u64> {
+                if !self.filter.may_contain(object) {
+                    return None;
+                }
+                self.map.lock().unwrap().get(&object).copied()
+            }
+
+            fn ended_fast(&self, object: usize) -> bool {
+                if !self.filter.may_contain(object) {
+                    return false;
+                }
+                let mut m = self.map.lock().unwrap();
+                if m.remove(&object).is_some() {
+                    self.filter.dec(object);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        let table = Arc::new(Table {
+            map: Mutex::new(crate::host::FastMap::default()),
+            filter: ObjectFilter::new(),
+        });
+
+        // 1. Direct replacement on an occupied key keeps bucket count at 1.
+        let rep_key = 0x7_0000_0040usize;
+        assert!(!table.filter.may_contain(rep_key));
+        table.insert_first_or_replace(rep_key, 0x100);
+        assert_eq!(table.lookup_fast(rep_key), Some(0x100));
+        table.insert_first_or_replace(rep_key, 0x200);
+        assert_eq!(table.lookup_fast(rep_key), Some(0x200));
+        assert!(table.ended_fast(rep_key));
+        assert!(!table.filter.may_contain(rep_key));
+
+        // 2. Race first insertion of previously absent keys (each in a fresh,
+        //    guaranteed-zero bucket) against lock-free readers hammering
+        //    `may_contain` / `lookup_fast` and a map-observer checking
+        //    `map.contains_key` across the exact insertion window. Keys stay
+        //    live until readers join so preemption can never cause false flakes.
+        let mut used_buckets = vec![false; OBJECT_FILTER_BUCKETS];
+        let mut fresh_keys = Vec::with_capacity(2_000);
+        let mut cand = 0x9_0000_0000usize;
+        while fresh_keys.len() < 2_000 {
+            let b = ObjectFilter::bucket(cand);
+            if !used_buckets[b] {
+                used_buckets[b] = true;
+                fresh_keys.push(cand);
+            }
+            cand += 0x80;
+        }
+        let fresh_keys = Arc::new(fresh_keys);
+        let published_count = Arc::new(AtomicUsize::new(0));
+        let in_flight_key = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let t = Arc::clone(&table);
+            let keys = Arc::clone(&fresh_keys);
+            let pub_n = Arc::clone(&published_count);
+            let inflight = Arc::clone(&in_flight_key);
+            let st = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut checks = 0u64;
+                while !st.load(Ordering::Relaxed) {
+                    // Continuously probe the key currently being inserted for the first time.
+                    let k_now = inflight.load(Ordering::Acquire);
+                    if k_now != 0 {
+                        let _ = t.filter.may_contain(k_now);
+                    }
+                    // Every key published so far must never fail the negative fast path.
+                    let n = pub_n.load(Ordering::Acquire);
+                    if n > 0 {
+                        let idx = n - 1;
+                        let k = keys[idx];
+                        assert!(
+                            t.filter.may_contain(k),
+                            "negative fast path returned false for published key {k:#x}"
+                        );
+                        assert_eq!(t.lookup_fast(k), Some(0x10_0000 + idx as u64));
+                        checks += 1;
+                    }
+                }
+                checks
+            }));
+        }
+
+        // Concurrent map-observer thread: acquires `map` directly without
+        // waiting on `published_count`, proving that whenever a fresh key
+        // becomes visible in `by_object`, `may_contain` is already true.
+        let observer = {
+            let t = Arc::clone(&table);
+            let inflight = Arc::clone(&in_flight_key);
+            let st = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut map_hits = 0u64;
+                while !st.load(Ordering::Relaxed) {
+                    let k = inflight.load(Ordering::Acquire);
+                    if k == 0 {
+                        continue;
+                    }
+                    if t.map.lock().unwrap().contains_key(&k) {
+                        assert!(
+                            t.filter.may_contain(k),
+                            "key {k:#x} was visible in by_object while ObjectFilter reported 0"
+                        );
+                        map_hits += 1;
+                    }
+                }
+                map_hits
+            })
+        };
+
+        for (idx, &k) in fresh_keys.iter().enumerate() {
+            assert!(!table.filter.may_contain(k), "fresh key {k:#x} must start with zero bucket");
+            in_flight_key.store(k, Ordering::Release);
+            table.insert_first_or_replace(k, 0x10_0000 + idx as u64);
+            published_count.store(idx + 1, Ordering::Release);
+        }
+
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+        let _ = observer.join().unwrap();
+
+        // 3. Verify `ended_fast` never misses any freshly inserted key and leaves
+        //    both map and filter buckets at exact zero.
+        for &k in fresh_keys.iter() {
+            assert!(
+                table.ended_fast(k),
+                "ended negative fast path missed freshly inserted key {k:#x}"
+            );
+        }
+        assert!(table.map.lock().unwrap().is_empty());
+        assert!(table.filter.counts.iter().all(|c| c.load(Ordering::Acquire) == 0));
     }
 
     #[test]
