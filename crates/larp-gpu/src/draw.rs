@@ -2281,21 +2281,12 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.topology_set && self.topology == topology {
+            return;
+        }
         self.topology = topology;
         self.topology_set = true;
-        let host = match topology {
-            RECTANGLES => 4,
-            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "topology: a console topology is drawn as a triangle list");
-                4
-            }
-            t => t,
-        };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        emit_topology(list, topology);
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2623,28 +2614,47 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if !self.viewports.is_empty() && viewports_eq(&self.viewports, viewports) {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if !self.scissors.is_empty() && rects_eq(&self.scissors, rects) {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if let (Some(prev), Some(next)) = (self.blend, factor)
+            && f32_array_eq(&prev, next)
+        {
+            return;
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if let Some(prev) = self.depth_bounds
+            && f32_array_eq(&prev, &[min, max])
+        {
+            return;
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
@@ -2691,7 +2701,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         if self.topology_set {
-            self.set_topology(list, self.topology);
+            emit_topology(list, self.topology);
         }
         if self.targets_set {
             self.targets_viewed(list);
@@ -2705,8 +2715,7 @@ impl State {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -7495,11 +7504,80 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
-        // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
+    }
+}
+
+fn emit_topology(list: &HostList, topology: u32) {
+    let host = match topology {
+        RECTANGLES => 4,
+        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+            once!(topology, "topology: a console topology is drawn as a triangle list");
+            4
+        }
+        t => t,
+    };
+    // SAFETY: an open list.
+    unsafe {
+        list.list
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+    };
+}
+
+fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
+                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
+                && x.Width.to_bits() == y.Width.to_bits()
+                && x.Height.to_bits() == y.Height.to_bits()
+                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
+                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
+        })
+}
+
+fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom)
+}
+
+#[cfg(test)]
+mod fixed_state_tests {
+    use super::*;
+
+    #[test]
+    fn f32_array_eq_is_bitwise_exact() {
+        assert!(f32_array_eq(&[0.0, 1.0, -0.0, 2.5], &[0.0, 1.0, -0.0, 2.5]));
+        assert!(!f32_array_eq(&[0.0, 1.0], &[-0.0, 1.0]));
+        assert!(f32_array_eq(&[f32::NAN], &[f32::NAN]));
+    }
+
+    #[test]
+    fn viewports_eq_checks_length_and_all_fields() {
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 3840.0,
+            Height: 2160.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert!(viewports_eq(&[vp], &[vp]));
+        assert!(!viewports_eq(&[vp], &[vp, vp]));
+        let mut neg_zero = vp;
+        neg_zero.TopLeftX = -0.0;
+        assert!(!viewports_eq(&[vp], &[neg_zero]));
+        let mut diff_depth = vp;
+        diff_depth.MaxDepth = 0.5;
+        assert!(!viewports_eq(&[vp], &[diff_depth]));
     }
 }
 
