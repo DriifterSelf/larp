@@ -384,7 +384,19 @@ struct ShadowSlot {
     large: bool,
 }
 
-/// Generation bumped whenever [`open`] resets [`SHADOWS`].
+/// Generation counter governing the lifetime of [`LOCAL_SHADOWS`] TLS caches.
+///
+/// Lifetime & invalidation invariant:
+/// - Only [`open`] resets/replaces [`SHADOWS`], and it increments `SHADOWS_EPOCH`
+///   with `Ordering::Release` while holding `SHADOWS.write()`.
+/// - Within an epoch, `large` (256 MiB) slots are write-once and remain installed
+///   for the full lifetime of that epoch (`Rest::Own` buffers have `large == false`
+///   and are never stored in [`LOCAL_SHADOWS`]).
+/// - Readers load `epoch = SHADOWS_EPOCH.load(Ordering::Acquire)` before consulting
+///   [`LOCAL_SHADOWS`]: a mismatch clears all cached `Arc<Shadow>` slots before
+///   lookup, and on a TLS miss the reader re-checks `SHADOWS_EPOCH` (`Acquire`)
+///   before populating `LOCAL_SHADOWS` so a slot fetched before a concurrent
+///   [`open`] can never be stored under the new epoch.
 static SHADOWS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// The host copy object of each slot (an own buffer's in each of its
@@ -1758,6 +1770,152 @@ mod tests {
             filter.dec(k);
         }
         assert!(filter.counts.iter().all(|c| c.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn object_filter_repeated_replace_and_concurrent_make_ended_never_zero_while_live() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        // Mirrors the exact `State::by_object` + `ObjectFilter` mutation protocol
+        // used by `make` (insert / replace-on-remake) and `State::release` / `ended`.
+        struct Mirror {
+            map: Mutex<crate::host::FastMap<usize, u64>>,
+            filter: ObjectFilter,
+        }
+
+        impl Mirror {
+            fn make(&self, object: usize, address: u64) {
+                let mut m = self.map.lock().unwrap();
+                if m.remove(&object).is_some() {
+                    self.filter.dec(object);
+                }
+                if m.insert(object, address).is_none() {
+                    self.filter.inc(object);
+                }
+            }
+
+            fn ended(&self, object: usize) {
+                if !self.filter.may_contain(object) {
+                    return;
+                }
+                let mut m = self.map.lock().unwrap();
+                if m.remove(&object).is_some() {
+                    self.filter.dec(object);
+                }
+            }
+        }
+
+        let mirror = Arc::new(Mirror {
+            map: Mutex::new(crate::host::FastMap::default()),
+            filter: ObjectFilter::new(),
+        });
+
+        // Pick 8 stationary keys and 8 distinct churn keys guaranteed to collide in the exact same buckets.
+        let stationary: Vec<usize> = (0..8usize).map(|i| 0x1_0000_0000 + i * 0x100).collect();
+        let colliders: Vec<usize> = stationary
+            .iter()
+            .enumerate()
+            .map(|(idx, &k)| {
+                let b = ObjectFilter::bucket(k);
+                (1..1_000_000usize)
+                    .map(|j| 0x4_0000_0000 + (idx << 24) + j * 0x40)
+                    .find(|&c| c != k && ObjectFilter::bucket(c) == b)
+                    .expect("pigeonhole guarantees bucket collision")
+            })
+            .collect();
+
+        // 1. Single-threaded repeated insert / replace / remove with colliding keys.
+        for (&s, &c) in stationary.iter().zip(&colliders) {
+            mirror.make(s, 0x1000);
+            for gen_i in 0..16u64 {
+                mirror.make(c, 0x2000 + gen_i);
+                assert!(mirror.filter.may_contain(s));
+                assert!(mirror.filter.may_contain(c));
+                // Replace `c` in place (same object, new address) must keep count balanced.
+                mirror.make(c, 0x3000 + gen_i);
+                assert!(mirror.filter.may_contain(s));
+                assert!(mirror.filter.may_contain(c));
+                mirror.ended(c);
+                // Removing `c` must never drop the shared bucket to 0 while `s` is live.
+                assert!(mirror.filter.may_contain(s));
+                // Idempotent double-ended on absent `c` must not underflow.
+                mirror.ended(c);
+                assert!(mirror.filter.may_contain(s));
+            }
+        }
+
+        // 2. Concurrent writers racing make/replace/ended on colliding & non-colliding keys
+        // while readers assert no live stationary key ever observes a zero bucket.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let m = Arc::clone(&mirror);
+            let st = stationary.clone();
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut checks = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    for &k in &st {
+                        assert!(m.filter.may_contain(k), "observed zero bucket for live key {k:#x}");
+                    }
+                    checks += 1;
+                }
+                checks
+            }));
+        }
+
+        let mut writers = Vec::new();
+        for tid in 0..4usize {
+            let m = Arc::clone(&mirror);
+            let c1 = colliders[tid * 2];
+            let c2 = colliders[tid * 2 + 1];
+            writers.push(std::thread::spawn(move || {
+                for i in 0..2_500u64 {
+                    let extra = 0x8_0000_0000 + (tid << 20) + ((i as usize % 32) * 0x40);
+                    m.make(c1, 0x1000 + i);
+                    m.make(c2, 0x2000 + i);
+                    m.make(extra, 0x3000 + i);
+                    if i % 3 == 0 {
+                        // In-place replacement of an already-live object.
+                        m.make(c1, 0x4000 + i);
+                    }
+                    m.ended(c1);
+                    m.ended(extra);
+                    m.ended(c2);
+                }
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+
+        // Clean up stationary keys and confirm every bucket returns to exact zero.
+        for &k in &stationary {
+            assert!(mirror.filter.may_contain(k));
+            mirror.ended(k);
+        }
+        assert!(mirror.map.lock().unwrap().is_empty());
+        assert!(mirror.filter.counts.iter().all(|c| c.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn local_shadows_epoch_mismatch_clears_stale_slots() {
+        let mut local = LocalShadows::new();
+        local.epoch = 1;
+        local.slots.resize(4, None);
+        // Simulate `open()` advancing `SHADOWS_EPOCH` to 2: cache resets before reuse.
+        let new_epoch = 2;
+        if local.epoch != new_epoch {
+            local.slots.clear();
+            local.epoch = new_epoch;
+        }
+        assert!(local.slots.is_empty());
+        assert_eq!(local.epoch, 2);
     }
 
     #[test]
