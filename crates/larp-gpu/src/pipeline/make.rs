@@ -58,11 +58,13 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// First title frame in which a budgeted wait (`LARP_PIPELINE_WAIT_MS`)
+    /// dropped a draw with this pipeline (`u64::MAX` while never dropped).
+    /// Tracking the frame instead of a boolean prevents same-frame repeats
+    /// (including zero-budget returns) from escalating immediately into an
+    /// unbounded `wait_for` / inline `claim()` while a worker is building the
+    /// PSO, while preserving next-frame full-wait protection (#335).
+    dropped_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -87,7 +89,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -106,7 +108,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
     }
@@ -507,6 +509,12 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Non-blocking peek of `p`'s host pipeline: returns `Some` only if already
+/// made, without queuing, waiting, or updating drop state.
+pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
+    p.made.get()?.as_ref()
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -525,35 +533,50 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        match budgeted_wait(
-            p.lasting(),
-            p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
-            quad_variant_waits(),
-        ) {
-            BudgetedWait::SkipQuadVariant => {
-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                // back to the already-compiled `base` pipeline while workers compile
-                // this variant in the background. Spend 0 ms of the frame's wait
-                // budget so normal pipelines keep the full budget.
-            }
-            BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+        // When worker spawning failed (`!workers()`), `start` already built `p`
+        // synchronously; re-check before applying any budget/wait path.
+        if p.made.get().is_none() {
+            match budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                p.dropped_frame.load(Ordering::Acquire),
+                frame,
+                pipeline_wait_budget(),
+                quad_variant_waits(),
+            ) {
+                BudgetedWait::SkipQuadVariant => {
+                    // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+                    // back to the already-compiled `base` pipeline while workers compile
+                    // this variant in the background. Spend 0 ms of the frame's wait
+                    // budget so normal pipelines keep the full budget.
                 }
-            }
-            BudgetedWait::DefaultPath => {
-                if waits_for_all() {
-                    wait_for(p, frame);
-                } else {
-                    wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                        wait_lasting(p, frame);
+                BudgetedWait::SkipInFlight => {
+                    // Already queued and dropped earlier in this frame: return `None`
+                    // immediately (0 us) without spending more frame budget or
+                    // escalating into a same-frame `wait_for` / inline `claim()`.
+                }
+                BudgetedWait::Wait(budget) => {
+                    wait_budgeted(p, frame, budget);
+                    if p.made.get().is_none() {
+                        // Record the earliest frame this pipeline missed its budget so
+                        // same-frame repeats take `SkipInFlight` while later frames still
+                        // fall back to `DefaultPath` (#335).
+                        let _ = p.dropped_frame.compare_exchange(
+                            u64::MAX,
+                            frame,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
+                BudgetedWait::DefaultPath => {
+                    if waits_for_all() {
+                        wait_for(p, frame);
+                    } else {
+                        wait(p, frame);
+                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                            wait_lasting(p, frame);
+                        }
                     }
                 }
             }
@@ -565,20 +588,34 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BudgetedWait {
     SkipQuadVariant,
+    SkipInFlight,
     Wait(Duration),
     DefaultPath,
 }
 
-/// A quad mask variant that is not lasting is never waited for unless
-/// `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
-/// wait budget: its draw has the base pipeline meanwhile
-/// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
-/// into a target kept across frames) keeps the default wait: drawn whole
-/// there, the pixels the mask leaves out would stay.
+/// Wait policy for pipelines not yet ready in [`ready`]:
+///
+/// - `lasting` pipelines (compute + `BAKE_PIXEL_SHADERS`, including lasting
+///   quad mask variants) always use `DefaultPath`.
+/// - Non-lasting quad mask variants are never waited for unless
+///   `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`], #1640) — and even then
+///   skip the budget under `LARP_PIPELINE_WAIT_MS` (#1277) because
+///   `draw::State::quad_pipeline` falls back to the base pipeline.
+/// - Without `LARP_PIPELINE_WAIT_MS` (unset or `0`), all other pipelines use
+///   `DefaultPath`.
+/// - Under `LARP_PIPELINE_WAIT_MS > 0`:
+///   - First miss (`dropped_frame == u64::MAX`) spends up to `budget` so fast
+///     PSOs still complete in-frame.
+///   - Same-frame repeats (`frame <= dropped_frame`, also guarding a 1-frame
+///     stale read across `ORIGIN`) take `SkipInFlight` instead of escalating to
+///     same-frame `wait_for` / inline `claim()`.
+///   - Later frames (`frame > dropped_frame`) fall back to `DefaultPath` to
+///     preserve Issue #335 cross-frame protection for unknown one-time passes.
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    dropped_frame: u64,
+    frame: u64,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -589,8 +626,9 @@ fn budgeted_wait(
         return BudgetedWait::SkipQuadVariant;
     }
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
+        Some(d) if dropped_frame == u64::MAX => BudgetedWait::Wait(d),
+        Some(_) if frame <= dropped_frame => BudgetedWait::SkipInFlight,
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -1702,6 +1740,37 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Maximum concurrent workers temporarily raised to `THREAD_PRIORITY_NORMAL`
+/// while building draw-requested (`asked != u64::MAX`) pipelines during play.
+/// Capping at 4 avoids `BELOW_NORMAL` priority inversion against DirectStorage
+/// and background threads on critical-path PSOs while leaving remaining workers
+/// at `BELOW_NORMAL` so large bursts cannot starve recording threads.
+const MAX_BOOSTED_REQUESTED: usize = 4;
+static BOOSTED_REQUESTED: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII lease for one `THREAD_PRIORITY_NORMAL` worker slot; releases on drop
+/// even if `Pending::make` unwinds.
+struct BoostGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> BoostGuard<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, cap: usize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < cap).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self { counter })
+    }
+}
+
+impl Drop for BoostGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1767,7 +1836,11 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             // Below the title's own threads (loading, recording),
             // but not while it is held at its menu, where it has
             // little to do ([`raise_in_hold`]).
-            let raise = raised_now(holding_input(), raise_in_hold());
+            let hold_raise = raised_now(holding_input(), raise_in_hold());
+            let boost = (!hold_raise && p.asked.load(Ordering::Relaxed) != u64::MAX)
+                .then(|| BoostGuard::try_acquire(&BOOSTED_REQUESTED, MAX_BOOSTED_REQUESTED))
+                .flatten();
+            let raise = hold_raise || boost.is_some();
             if raised != Some(raise) {
                 raised = Some(raise);
                 // SAFETY: a plain call on our own thread.
@@ -1787,6 +1860,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 p.make();
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
+            drop(boost);
             let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
             WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
             WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -2701,28 +2775,42 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn quad_mask_variants_skip_wait_budget_and_same_frame_retries_skip_in_flight() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                for dropped_frame in [u64::MAX, 10, 11] {
+                    assert_eq!(
+                        budgeted_wait(lasting, is_quad, dropped_frame, 11, None, true),
+                        BudgetedWait::DefaultPath
+                    );
                 }
             }
         }
-        // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
-        // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        // Lasting pipelines always keep the default wait path.
+        for is_quad in [false, true] {
+            for dropped_frame in [u64::MAX, 10, 11] {
+                assert_eq!(
+                    budgeted_wait(true, is_quad, dropped_frame, 11, b, true),
+                    BudgetedWait::DefaultPath
+                );
+            }
+        }
+        // Non-lasting quad_mask variants skip spending wait budget immediately (#1277).
+        assert_eq!(budgeted_wait(false, true, u64::MAX, 10, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 10, 10, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 10, 11, b, true), BudgetedWait::SkipQuadVariant);
+        // Normal non-lasting pipelines spend budget on first miss, skip repeats in the
+        // same frame (and 1-frame stale reads across ORIGIN), and fall back to DefaultPath
+        // on strictly later frames to preserve Issue #335 cross-frame protection.
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
+            budgeted_wait(false, false, u64::MAX, 10, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 10, 10, b, true), BudgetedWait::SkipInFlight);
+        assert_eq!(budgeted_wait(false, false, 11, 10, b, true), BudgetedWait::SkipInFlight);
+        assert_eq!(budgeted_wait(false, false, 10, 11, b, true), BudgetedWait::DefaultPath);
     }
 
     #[test]
@@ -2738,17 +2826,23 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
+            for dropped_frame in [u64::MAX, 10, 11] {
+                assert_eq!(
+                    budgeted_wait(false, true, dropped_frame, 11, budget, false),
+                    BudgetedWait::SkipQuadVariant
+                );
                 // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+                assert_eq!(
+                    budgeted_wait(true, true, dropped_frame, 11, budget, false),
+                    BudgetedWait::DefaultPath
+                );
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
+            budgeted_wait(false, false, u64::MAX, 10, b, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }
@@ -2766,6 +2860,76 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    #[test]
+    fn peek_returns_none_without_side_effects_on_cold_pipeline() {
+        let p = pending("vertex", "v_cold");
+        assert!(peek(&p).is_none());
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(p.dropped_frame.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn frame_budget_exhausts_within_frame_and_resets_next_frame() {
+        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let budget = Duration::from_millis(8);
+        let mut ran = 0usize;
+
+        // First caller sleeps past the budget, exhausting frame 100.
+        run_with_frame_budget(&spent, budget, 100, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+            std::thread::sleep(Duration::from_millis(12));
+        });
+        assert_eq!(ran, 1);
+
+        // Second caller in the same frame sees zero remaining budget and skips closure.
+        run_with_frame_budget(&spent, budget, 100, |_| {
+            ran += 1;
+        });
+        assert_eq!(ran, 1);
+
+        // Concurrent caller while budget is held by another thread also skips immediately.
+        {
+            let mut guard = spent.lock().unwrap();
+            *guard = (101, budget);
+        }
+        run_with_frame_budget(&spent, budget, 101, |_| {
+            ran += 1;
+        });
+        assert_eq!(ran, 1);
+
+        // Next frame resets the shared budget cleanly.
+        run_with_frame_budget(&spent, budget, 102, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+        });
+        assert_eq!(ran, 2);
+    }
+
+    #[test]
+    fn boost_guard_enforces_cap_and_releases_on_drop() {
+        let counter = AtomicUsize::new(0);
+        let mut guards = Vec::new();
+        for i in 0..MAX_BOOSTED_REQUESTED {
+            let g = BoostGuard::try_acquire(&counter, MAX_BOOSTED_REQUESTED);
+            assert!(g.is_some(), "slot {i} should succeed");
+            guards.push(g.unwrap());
+        }
+        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_REQUESTED);
+        assert!(BoostGuard::try_acquire(&counter, MAX_BOOSTED_REQUESTED).is_none());
+
+        drop(guards.pop());
+        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_REQUESTED - 1);
+        let reacquired = BoostGuard::try_acquire(&counter, MAX_BOOSTED_REQUESTED);
+        assert!(reacquired.is_some());
+        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_REQUESTED);
+
+        drop(reacquired);
+        drop(guards);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }
 
