@@ -2070,6 +2070,129 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_wait_release_any_value_wait_and_queue_drop_stress() {
+        let _serial = lock(&TEST_LOCK);
+        {
+            let mut w = lock(&WAITING);
+            w.clear();
+            WAITING_NONEMPTY.store(false, Ordering::SeqCst);
+        }
+
+        // Real COM fences kept alive across the entire concurrent stress run.
+        let mut gate_fence: This = std::ptr::null_mut();
+        let mut out_fence: This = std::ptr::null_mut();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null_mut(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut gate_fence,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null_mut(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut out_fence,
+            ),
+            S_OK
+        );
+        let gate_addr = gate_fence as usize;
+        let out_addr = out_fence as usize;
+
+        let active_workers = AtomicU64::new(4);
+        let active_ref = &active_workers;
+        let next_val = AtomicU64::new(1);
+        let next_val_ref = &next_val;
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+
+        std::thread::scope(|s| {
+            // 4 queue lifecycle threads: create real Queues, attach unmet fence
+            // waits + held signals (adding to WAITING), and race satisfying the
+            // fence vs destroying the Queue via `release()` while still listed
+            // in WAITING.
+            for tid in 0..4usize {
+                s.spawn(move || {
+                    for iter in 0..120usize {
+                        let mut q: This = std::ptr::null_mut();
+                        assert_eq!(
+                            create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q),
+                            S_OK
+                        );
+                        let target = next_val_ref.fetch_add(1, Ordering::Relaxed) + 10_000;
+                        assert_eq!(wait(q, gate_addr as This, target), S_OK);
+                        assert_eq!(signal(q, out_addr as This, target), S_OK);
+
+                        // Half the queues get their wait satisfied and drained;
+                        // the other half are released/freed while still armed
+                        // in `WAITING`, racing `any_value_wait_met` and
+                        // `release_held` raw-pointer inspection.
+                        if (iter + tid).is_multiple_of(2) {
+                            crate::fence::set(gate_addr as This, target);
+                            release_held(false, Releaser::Fence);
+                        }
+                        assert_eq!(release(q), 0);
+                    }
+                    active_ref.fetch_sub(1, Ordering::Release);
+                });
+            }
+
+            // Inspector thread: hammers `any_value_wait_met`, `held_report`,
+            // and verifies the `WAITING_NONEMPTY` mirror invariant under lock.
+            s.spawn(move || {
+                while active_ref.load(Ordering::Acquire) > 0 {
+                    let _ = any_value_wait_met();
+                    let _ = held_report();
+                    {
+                        let w = lock(&WAITING);
+                        assert_eq!(
+                            WAITING_NONEMPTY.load(Ordering::SeqCst),
+                            !w.is_empty(),
+                            "WAITING_NONEMPTY diverged from WAITING under lock"
+                        );
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            // Releaser thread: continuously runs speculative, synchronous, and
+            // present-forced release passes exercising RELEASING's reusable
+            // snapshot buffer and RECHECK handoff across concurrent drops.
+            s.spawn(move || {
+                let mut step = 0usize;
+                while active_ref.load(Ordering::Acquire) > 0 {
+                    match step % 4 {
+                        0 => release_held(false, Releaser::Queue),
+                        1 => release_held(false, Releaser::Watcher),
+                        2 => release_held(false, Releaser::Fence),
+                        _ => release_held_at_present(false),
+                    }
+                    step += 1;
+                    std::thread::yield_now();
+                }
+            });
+        });
+
+        release_held_at_present(false);
+        assert!(lock(&WAITING).is_empty());
+        assert!(!WAITING_NONEMPTY.load(Ordering::SeqCst));
+
+        // Release both COM test fences via IUnknown::Release (vtable slot 2).
+        for fence_ptr in [gate_fence, out_fence] {
+            // SAFETY: valid COM fence objects created above with refcount 1.
+            unsafe {
+                let vtbl = *(fence_ptr as *const *const *const ());
+                let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+                assert_eq!(rel(fence_ptr), 0);
+            }
+        }
+    }
+
+    #[test]
     fn held_vecdeque_preserves_fifo_wait_and_signal_order() {
         let mut held: VecDeque<Held> = VecDeque::new();
         for i in 0..32u64 {
