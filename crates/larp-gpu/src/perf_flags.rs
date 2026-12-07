@@ -66,6 +66,16 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
