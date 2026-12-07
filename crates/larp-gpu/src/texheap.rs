@@ -281,6 +281,7 @@ fn spare_thread(allocator: &'static Allocator) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("texture heaps ahead".into()).spawn(move || {
+            crate::host::background_thread();
             let mut made = 0u64;
             loop {
                 // SAFETY: a plain wait on the event made when PRERESERVE was set.
