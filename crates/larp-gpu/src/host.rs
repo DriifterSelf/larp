@@ -14275,13 +14275,19 @@ fn swapchain_buffers_override() -> Option<u32> {
     })
 }
 
+/// The most presented frames [`max_frame_latency`] lets stay in flight. A
+/// flip-model swap chain needs one buffer per frame in flight, one on
+/// screen and one to draw into (`in flight + 2`), and [`buffers`] makes at
+/// most 4 outside Streamline's frame generation, so the cap is 2.
+const MAX_FRAME_LATENCY_CAP: usize = 2;
+
 fn parse_max_frame_latency(raw: Option<&str>, reflex_unpaced: bool) -> Option<usize> {
     match raw.map(str::trim) {
         Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => None,
         Some(v) if !v.is_empty() => v
             .parse::<usize>()
             .ok()
-            .map(|n| n.clamp(1, 4))
+            .map(|n| n.clamp(1, MAX_FRAME_LATENCY_CAP))
             .or_else(|| reflex_unpaced.then_some(1)),
         _ => reflex_unpaced.then_some(1),
     }
@@ -14289,7 +14295,7 @@ fn parse_max_frame_latency(raw: Option<&str>, reflex_unpaced: bool) -> Option<us
 
 /// Maximum number of previously presented frames allowed to stay in flight on
 /// the GPU when presenting to a real window without Reflex's pre-tick sleep
-/// (`LARP_MAX_FRAME_LATENCY`: `0`/`off` disables; `1..=4` overrides; defaults
+/// (`LARP_MAX_FRAME_LATENCY`: `0`/`off` disables; `1..=2` overrides; defaults
 /// to `1` when `!reflex::sleep_enabled()`).
 fn max_frame_latency() -> Option<usize> {
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -14322,7 +14328,8 @@ fn resolve_swapchain_buffers(
     } else if let Some(n) = explicit_override {
         n
     } else if reflex_unpaced || latency_cap.is_some() {
-        latency_cap.map_or(3, |lat| (lat as u32 + 1).clamp(3, 4))
+        // One buffer per frame in flight, one on screen, one to draw into.
+        latency_cap.map_or(3, |lat| (lat as u32 + 2).clamp(3, 4))
     } else {
         BUFFERS
     }
@@ -19353,8 +19360,16 @@ mod present_pacer_tests {
     fn swapchain_buffers_scale_to_three_when_reflex_sleep_is_disabled() {
         assert_eq!(resolve_swapchain_buffers(None, 0, None, false, None), 2);
         assert_eq!(resolve_swapchain_buffers(None, 0, None, true, Some(1)), 3);
-        assert_eq!(resolve_swapchain_buffers(None, 0, None, true, Some(2)), 3);
-        assert_eq!(resolve_swapchain_buffers(None, 0, None, true, Some(3)), 4);
+        assert_eq!(resolve_swapchain_buffers(None, 0, None, true, None), 3);
+        // Every in-flight cap the variable can give has its `cap + 2` buffers.
+        for cap in 1..=super::MAX_FRAME_LATENCY_CAP {
+            assert_eq!(
+                resolve_swapchain_buffers(None, 0, None, true, Some(cap)),
+                cap as u32 + 2,
+                "cap {cap}"
+            );
+            assert_eq!(resolve_swapchain_buffers(None, 0, None, false, Some(cap)), cap as u32 + 2);
+        }
         assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, Some(1)), 2);
         assert_eq!(resolve_swapchain_buffers(None, 1, Some(2), true, Some(1)), 4);
         assert_eq!(resolve_swapchain_buffers(Some(5), 1, Some(2), true, Some(1)), 5);
@@ -19371,7 +19386,11 @@ mod present_pacer_tests {
         assert_eq!(parse_max_frame_latency(Some("0"), true), None);
         assert_eq!(parse_max_frame_latency(Some("off"), true), None);
         assert_eq!(parse_max_frame_latency(Some("2"), false), Some(2));
-        assert_eq!(parse_max_frame_latency(Some("9"), true), Some(4));
+        assert_eq!(parse_max_frame_latency(Some("1"), true), Some(1));
+        // More than two in flight would need more buffers than are made.
+        assert_eq!(parse_max_frame_latency(Some("3"), true), Some(2));
+        assert_eq!(parse_max_frame_latency(Some("9"), true), Some(2));
+        assert_eq!(parse_max_frame_latency(Some("9"), false), Some(2));
     }
 
     #[test]
