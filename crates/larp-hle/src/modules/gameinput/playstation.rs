@@ -225,6 +225,24 @@ fn sync_active_hooks() {
     larp_loader::ps5_rumble::set_active(active);
 }
 
+/// Updates [`CONNECTED_NOW`] from the SDL3 backend when a PlayStation pad
+/// connects or disconnects, so hot-plugged pads under SDL also activate PS5
+/// trigger/rumble/haptics hooks.
+#[cfg(windows)]
+pub(super) fn note_sdl_connected(any_sony: bool) {
+    if RELEASING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if CONNECTED_NOW.swap(any_sony, std::sync::atomic::Ordering::AcqRel) != any_sony {
+        sync_active_hooks();
+        if any_sony {
+            super::haptics::on_playstation_connected();
+        } else if !enabled() {
+            clear_effects();
+        }
+    }
+}
+
 fn clear_effects() {
     *HOOKED
         .lock()
@@ -426,6 +444,22 @@ fn per_trigger(built: Triggers, levels: Triggers) -> Triggers {
     }
 }
 
+/// Builds the 47-byte DualSense `DS5EffectsState_t` payload for SDL3's
+/// `SDL_SendGamepadEffect` (only trigger flags set, leaving rumble and LED to
+/// SDL's dedicated APIs). Returns `None` if neither trigger has a command.
+pub(super) fn sdl_effect_payload(triggers: Triggers) -> Option<[u8; 47]> {
+    let mut buf = [0u8; 47];
+    if triggers.right[0] != 0 {
+        buf[0] |= 0x04;
+        buf[10..21].copy_from_slice(&triggers.right);
+    }
+    if triggers.left[0] != 0 {
+        buf[0] |= 0x08;
+        buf[21..32].copy_from_slice(&triggers.left);
+    }
+    (buf[0] != 0).then_some(buf)
+}
+
 /// Resolves the hardware report triggers from the previous sent state and the
 /// newly desired state: if a previously active trigger (`mode != 0 && mode != 0x05`)
 /// drops to zero, emit `effect_off()` (`0x05`) so the hardware releases it.
@@ -616,7 +650,10 @@ pub(super) fn install_hook() {
         tracing::warn!("adaptive triggers: could not make the pad apply slot writable");
         return;
     }
-    // SAFETY: writable now, and the original is called before it is replaced.
+    // Publish original BEFORE patching the vtable slot so concurrent title
+    // calls into `apply_hook` never observe `ORIGINAL == 0`.
+    ORIGINAL.store(original, Ordering::Release);
+    // SAFETY: writable now, and `ORIGINAL` is already published.
     unsafe { std::ptr::write_volatile(slot, apply_hook as *const () as usize) };
     // SAFETY: restore the page's protection.
     unsafe {
@@ -627,7 +664,6 @@ pub(super) fn install_hook() {
             &mut old,
         )
     };
-    ORIGINAL.store(original, Ordering::Release);
     if active {
         tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
     } else {
@@ -943,11 +979,23 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
+    rumble_report_full(pad, bluetooth, length, low, high, triggers, lightbar, 0)
+}
+
+pub(super) fn rumble_report_full(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    bt_seq: u8,
+) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
-        48
-    } else {
-        32
+    let min_usb = match pad {
+        Sony::DualSense => 48,
+        Sony::DualShock4 => 32,
     };
     let mut r = vec![0u8; if bluetooth { 78 } else { length.max(min_usb) }];
     // Where the part both transports share (flags, then the motors) starts.
@@ -958,7 +1006,7 @@ pub(super) fn rumble_report_with_lightbar(
         }
         (Sony::DualSense, true) => {
             r[0] = 0x31;
-            r[1] = 0x00; // sequence 0
+            r[1] = (bt_seq & 0x0F) << 4;
             r[2] = 0x10; // the tag Sony's driver sends
             3
         }
@@ -1193,7 +1241,7 @@ mod host {
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-        release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
+        release_report, resolve_trigger_transition, rumble_report_full, serial_mac,
         sync_active_hooks, triggers,
     };
 
@@ -1209,6 +1257,10 @@ mod host {
     /// The longest a reader waits for a rumble report to go out before it
     /// gives up on it and reads on.
     const WRITE_MS: u32 = 100;
+
+    /// Backoff after a failed output report write, so a pad that stops
+    /// accepting output reports does not throttle input polling to ~10 Hz.
+    const WRITE_RETRY: Duration = Duration::from_millis(500);
 
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
@@ -1454,6 +1506,8 @@ mod host {
             let status = unsafe { HidP_GetCaps(data, &mut caps) };
             unsafe { HidD_FreePreparsedData(data) };
             if status != HIDP_STATUS_SUCCESS
+                || caps.UsagePage != 0x01
+                || !matches!(caps.Usage, 0x04 | 0x05)
                 || caps.InputReportByteLength == 0
                 || caps.FeatureReportByteLength == 0
             {
@@ -1719,7 +1773,9 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut bt_seq: u8 = 0;
         let mut write_failed = false;
+        let mut last_write_fail: Option<Instant> = None;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -1733,31 +1789,46 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
+            let retry_ready = last_write_fail
+                .is_none_or(|failed_at| failed_at.elapsed() >= WRITE_RETRY);
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+                && retry_ready
                 && reports.output > 0
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
+                let outgoing_lightbar = if need_lightbar { lightbar } else { None };
+                let report = rumble_report_full(
                     kind,
                     bluetooth,
                     reports.output,
                     wanted.0,
                     wanted.1,
                     outgoing_triggers,
-                    lightbar,
+                    outgoing_lightbar,
+                    bt_seq,
                 );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
+                if bluetooth {
+                    bt_seq = bt_seq.wrapping_add(1) & 0x0F;
+                }
+                if write(handle, wrote, &report) {
+                    sent = wanted;
+                    sent_triggers = wanted_triggers;
+                    if need_lightbar {
+                        sent_lightbar = lightbar;
+                    }
+                    write_failed = false;
+                    last_write_fail = None;
+                } else {
+                    last_write_fail = Some(Instant::now());
+                    if !write_failed && !RELEASING.load(Ordering::Acquire) {
+                        write_failed = true;
+                        tracing::info!(
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad rumble report did not go out"
+                        );
+                    }
                 }
             }
             if RELEASING.load(Ordering::Acquire) {
@@ -1923,7 +1994,7 @@ mod host {
             left: effect_off(),
             right: effect_off(),
         };
-        let report = rumble_report_with_lightbar(kind, bluetooth, output_len, 0, 0, off, None);
+        let report = rumble_report_full(kind, bluetooth, output_len, 0, 0, off, None, 0);
         if !write(handle, wrote, &report) {
             tracing::debug!(
                 pad = kind.name(),
@@ -2841,5 +2912,35 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(8));
         }
+    }
+
+    #[test]
+    fn dualsense_usb_minimum_48_bytes_bt_seq_and_sdl_payload() {
+        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
+            start: 2,
+            end: 6,
+            strength: 8,
+        });
+        let triggers = Triggers {
+            left: weapon,
+            right: effect_off(),
+        };
+        // USB report is always at least 48 bytes even without lightbar.
+        let short_usb = rumble_report(Sony::DualSense, false, 32, 0, 0, triggers);
+        assert_eq!(short_usb.len(), 48);
+        assert_eq!(&short_usb[22..33], &weapon);
+
+        // Bluetooth sequence counter occupies the high nibble of byte 1.
+        let bt = rumble_report_full(Sony::DualSense, true, 78, 0, 0, triggers, None, 5);
+        assert_eq!(bt[0], 0x31);
+        assert_eq!(bt[1], 0x50);
+        assert_eq!(bt[2], 0x10);
+
+        // SDL 47-byte effect payload sets only trigger flags (0x04 | 0x08).
+        let payload = sdl_effect_payload(triggers).unwrap();
+        assert_eq!(payload[0], 0x04 | 0x08);
+        assert_eq!(&payload[10..21], &effect_off());
+        assert_eq!(&payload[21..32], &weapon);
+        assert_eq!(sdl_effect_payload(Triggers::default()), None);
     }
 }
