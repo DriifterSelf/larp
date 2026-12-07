@@ -1791,10 +1791,34 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The latest title frame checked by a submission, plus one. Zero means
+/// no submission has checked the store yet.
+static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Check the store at the first submission of each title frame. New kept
+/// textures enforce the same limit in `Store::release`.
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    trim_for_submission(&SUBMISSION_TRIMMED, crate::frame::current(), || with_mips(|m| m.store.trim()));
+}
+
+fn trim_for_submission(trimmed: &AtomicU64, frame: u64, trim: impl FnOnce()) {
+    let checked = frame + 1;
+    if trimmed.load(Relaxed) < checked {
+        trim();
+        // Publish only the frame sampled before trimming. If the title
+        // advances while we wait for the store, the next submit can check again.
+        trimmed.fetch_max(checked, Relaxed);
+    }
+}
+
+#[test]
+fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
+    let trimmed = AtomicU64::new(0);
+    let mut checks = 0;
+    for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
+        trim_for_submission(&trimmed, frame, || checks += 1);
+    }
+    assert_eq!(checks, 3);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
