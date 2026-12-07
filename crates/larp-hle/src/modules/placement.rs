@@ -205,18 +205,34 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
-/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// Mask of processors whose `EfficiencyClass` is strictly lower than the host's
+/// fastest core class (`0` on uniform-class CPUs such as dual-CCD Ryzen).
+fn efficiency_cores_mask(cores: &[(u8, u64)]) -> u64 {
+    let Some(fastest) = cores.iter().map(|core| core.0).max() else {
+        return 0;
+    };
+    cores
+        .iter()
+        .filter(|core| core.0 < fastest)
+        .fold(0, |all, core| all | core.1)
+}
+
+/// The host's foreground (`better`) and genuine lower-efficiency-class
+/// (`efficiency`) processor masks:
+/// - `better`: of cores in the fastest `EfficiencyClass`, those under the
+///   largest L3 cache domain (or one console-sized CCD when equal-sized L3
+///   domains exist); otherwise all of that class.
+/// - `efficiency`: strictly cores with `EfficiencyClass < fastest` (`0` on
+///   uniform-class CPUs, even with multiple L3 domains / CCDs).
+/// `None` where the host does not describe its cores or has several groups.
+fn topology_masks() -> Option<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
     let cores = classed_cores().ok()?;
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
+    let efficiency = efficiency_cores_mask(&cores);
     // (size, the processors under it) of each third-level cache over them.
     let caches: Vec<(u64, u64)> = described(CACHE)
         .unwrap_or_default()
@@ -226,7 +242,8 @@ fn better() -> Option<u64> {
         .filter(|cache| cache.1 & fast != 0)
         .collect();
     let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let better = if under & fast != 0 { under & fast } else { fast };
+    Some((better, efficiency))
 }
 
 /// Minimum logical processors in the fastest core class for automatic `fast`
@@ -244,7 +261,7 @@ const AUTO_BIND_MIN_LOGICAL_CPUS: u32 = 10;
 const AUTO_BG_MIN_LOGICAL_CPUS: u32 = 2;
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Fast { explicit: bool },
     Title,
@@ -255,21 +272,23 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") => Mode::Fast { explicit: true },
-            Err(_) => Mode::Fast { explicit: false },
-            Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast { explicit: false }
-            }
-        };
+        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
         mode
     })
+}
+
+/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
+/// reads it: anything else is [`Mode::Fast`] (`explicit: false`).
+fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
+        Some("title") => Mode::Title,
+        Some("free") => Mode::Free,
+        Some("fast") => Mode::Fast { explicit: true },
+        _ => Mode::Fast { explicit: false },
+    }
 }
 
 /// Whether `LARP_BG_CORES=free` disables E-core isolation for background threads.
@@ -280,17 +299,26 @@ fn bg_cores_free() -> bool {
     }
 }
 
-/// Selected processor masks for a hybrid CPU topology:
-/// - `fast`: P-cores for title + frame threads
-/// - `background`: E-cores for non-blocking background workers (reaper, disk writers, dstorage)
+/// Selected processor masks for a CPU topology:
+/// - `fast`: preferred P-cores / L3 domain for title + frame threads
+/// - `background`: genuine lower-`EfficiencyClass` E-cores for non-blocking
+///   background workers (reaper, disk writers, dstorage); `None` on
+///   uniform-class CPUs even when multiple L3 domains exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Masks {
     fast: Option<usize>,
     background: Option<usize>,
 }
 
-/// Pure topology selection helper for hybrid CPUs (unit-tested across P/E layouts).
-fn select_masks(better: u64, allowed: u64, explicit_fast: bool, bg_free: bool) -> Masks {
+/// Pure topology selection helper (unit-tested across hybrid P/E and
+/// uniform-class dual-CCD layouts).
+fn select_masks(
+    better: u64,
+    efficiency: u64,
+    allowed: u64,
+    explicit_fast: bool,
+    bg_free: bool,
+) -> Masks {
     let wanted = better & allowed;
     if wanted == 0 || wanted == allowed {
         return Masks { fast: None, background: None };
@@ -298,7 +326,9 @@ fn select_masks(better: u64, allowed: u64, explicit_fast: bool, bg_free: bool) -
     if !explicit_fast && wanted.count_ones() < AUTO_BIND_MIN_LOGICAL_CPUS {
         return Masks { fast: None, background: None };
     }
-    let e_cores = allowed & !wanted;
+    // Derive background isolation strictly from lower EfficiencyClass cores,
+    // never from uniform-class sibling CCDs outside the preferred L3 domain.
+    let e_cores = efficiency & allowed & !wanted;
     let background = if !bg_free && e_cores.count_ones() >= AUTO_BG_MIN_LOGICAL_CPUS {
         Some(e_cores as usize)
     } else {
@@ -306,7 +336,6 @@ fn select_masks(better: u64, allowed: u64, explicit_fast: bool, bg_free: bool) -
     };
     Masks { fast: Some(wanted as usize), background }
 }
-
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame and background threads bound as they
 /// start. Called once, before any title code runs.
@@ -352,7 +381,7 @@ fn chosen(explicit_fast: bool) -> Masks {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return Masks { fast: None, background: None };
     }
-    let Some(better) = better() else {
+    let Some((better, efficiency)) = topology_masks() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Masks { fast: None, background: None };
     };
@@ -365,7 +394,7 @@ fn chosen(explicit_fast: bool) -> Masks {
         );
         return Masks { fast: None, background: None };
     }
-    let masks = select_masks(better, allowed_u64, explicit_fast, bg_cores_free());
+    let masks = select_masks(better, efficiency, allowed_u64, explicit_fast, bg_cores_free());
     if masks.fast.is_none() {
         tracing::info!(
             better = listed(wanted),
@@ -681,7 +710,30 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Masks, largest_cache_mask, select_masks};
+    use super::{
+        CONSOLE_PROCESSORS, Masks, Mode, efficiency_cores_mask, largest_cache_mask, parse_mode,
+        select_masks,
+    };
+    use std::ffi::OsStr;
+
+    #[test]
+    fn cores_mode_reads_each_word_whatever_its_case() {
+        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
+        assert_eq!(parse_mode(None), Mode::Fast { explicit: false }, "unset");
+        assert_eq!(mode("fast"), Mode::Fast { explicit: true });
+        assert_eq!(mode("title"), Mode::Title);
+        assert_eq!(mode("free"), Mode::Free);
+        assert_eq!(mode("FREE"), Mode::Free);
+        assert_eq!(mode(" Title\r"), Mode::Title);
+    }
+
+    #[test]
+    fn cores_mode_reads_empty_and_other_values_as_fast() {
+        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
+        for value in ["", " ", "fre", "freely", "1"] {
+            assert_eq!(mode(value), Mode::Fast { explicit: false }, "{value:?}");
+        }
+    }
 
     #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {
@@ -765,60 +817,82 @@ mod tests {
     fn hybrid_dual_cluster_selects_p_and_e_masks_correctly() {
         // 4P+8E mobile (8 P-threads + 8 E-threads): auto-frees unless explicit fast
         let p4 = 0x00FFu64;
-        let all_4p8e = 0xFFFFu64;
+        let e8 = 0xFF00u64;
+        let all_4p8e = p4 | e8;
         assert_eq!(
-            select_masks(p4, all_4p8e, false, false),
+            select_masks(p4, e8, all_4p8e, false, false),
             Masks { fast: None, background: None }
         );
         assert_eq!(
-            select_masks(p4, all_4p8e, true, false),
+            select_masks(p4, e8, all_4p8e, true, false),
             Masks { fast: Some(0x00FF), background: Some(0xFF00) }
         );
 
         // Exact boundary: 9 auto-frees, 10 binds P + E
         let p9 = (1u64 << 9) - 1;
         let all_9_4 = (1u64 << 13) - 1;
+        let e_9_4 = all_9_4 & !p9;
         assert_eq!(
-            select_masks(p9, all_9_4, false, false),
+            select_masks(p9, e_9_4, all_9_4, false, false),
             Masks { fast: None, background: None }
         );
         assert_eq!(
-            select_masks(p9, all_9_4, true, false),
-            Masks { fast: Some(p9 as usize), background: Some((all_9_4 & !p9) as usize) }
+            select_masks(p9, e_9_4, all_9_4, true, false),
+            Masks { fast: Some(p9 as usize), background: Some(e_9_4 as usize) }
         );
 
         let p10 = (1u64 << 10) - 1;
         let all_10_4 = (1u64 << 14) - 1;
+        let e_10_4 = all_10_4 & !p10;
         assert_eq!(
-            select_masks(p10, all_10_4, false, false),
-            Masks { fast: Some(p10 as usize), background: Some((all_10_4 & !p10) as usize) }
+            select_masks(p10, e_10_4, all_10_4, false, false),
+            Masks { fast: Some(p10 as usize), background: Some(e_10_4 as usize) }
         );
 
         // 6P+4E desktop (12 P-threads 0-11, 4 E-cores 12-15)
         let p6 = 0x0FFFu64;
-        let all_6p4e = 0xFFFFu64;
+        let e4 = 0xF000u64;
+        let all_6p4e = p6 | e4;
         assert_eq!(
-            select_masks(p6, all_6p4e, false, false),
+            select_masks(p6, e4, all_6p4e, false, false),
             Masks { fast: Some(0x0FFF), background: Some(0xF000) }
         );
         // LARP_BG_CORES=free keeps P-core pinning while leaving background free
         assert_eq!(
-            select_masks(p6, all_6p4e, false, true),
+            select_masks(p6, e4, all_6p4e, false, true),
             Masks { fast: Some(0x0FFF), background: None }
         );
 
         // 8P+8E desktop (16 P-threads 0-15, 8 E-cores 16-23)
         let p8 = 0xFFFFu64;
-        let all_8p8e = 0x00FF_FFFFu64;
+        let e8_hi = 0x00FF_0000u64;
+        let all_8p8e = p8 | e8_hi;
         assert_eq!(
-            select_masks(p8, all_8p8e, false, false),
+            select_masks(p8, e8_hi, all_8p8e, false, false),
             Masks { fast: Some(0xFFFF), background: Some(0x00FF_0000) }
         );
 
         // Uniform CPU: nothing bound
         assert_eq!(
-            select_masks(0xFFFF, 0xFFFF, false, false),
+            select_masks(0xFFFF, 0, 0xFFFF, false, false),
             Masks { fast: None, background: None }
+        );
+    }
+
+    #[test]
+    fn uniform_class_dual_l3_domain_keeps_foreground_cache_preference_and_disables_ecore_isolation() {
+        // One efficiency class (0) across two 8C/16T L3 domains (e.g. dual-CCD Ryzen):
+        // no lower EfficiencyClass exists, so background/E-core isolation must stay None.
+        let allowed = 0xFFFF_FFFFu64;
+        let cores = [(0u8, 0x0000_FFFFu64), (0u8, 0xFFFF_0000u64)];
+        let efficiency = efficiency_cores_mask(&cores);
+        assert_eq!(efficiency, 0);
+
+        let preferred = largest_cache_mask(&[(32, 0x0000_FFFF), (32, 0xFFFF_0000)], allowed);
+        assert_eq!(preferred, 0x0000_FFFF);
+        assert_eq!(
+            select_masks(preferred, efficiency, allowed, false, false),
+            Masks { fast: Some(0x0000_FFFF), background: None }
         );
     }
 }
