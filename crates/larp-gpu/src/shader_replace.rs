@@ -189,6 +189,15 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    // The hashes `read` leaves to the translated game shaders.
+    let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
+    let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
+    native.sort_unstable();
+    native.dedup();
+    for hash_name in native {
+        hash.update(hash_name.as_bytes());
+        hash.update(&[0]);
+    }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");

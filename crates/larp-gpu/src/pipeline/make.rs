@@ -2209,72 +2209,6 @@ fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
     holding && raise_in_hold
 }
 
-/// Starts one pipeline worker. A worker the driver's compiler crashes under
-/// never returns (see [`guard_start`]): `lost` replaces it with one of
-/// these.
-fn spawn_worker() -> bool {
-    spawn_worker_slot(None)
-}
-
-fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
-    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-    let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
-    if let Some(stack) = worker_stack() {
-        builder = builder.stack_size(stack);
-    }
-    let spawned = builder.spawn(move || {
-        WORKER_SLOT.set(slot);
-        register_worker(slot);
-        // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
-        // worker past them has its own, which no waiter raises by.
-        let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
-        let (lock, mark) = match (PRIORITY_LOCKS.get(slot), BOOSTED.get(slot)) {
-            (Some(lock), Some(mark)) => (lock, mark),
-            _ => (&spare.0, &spare.1),
-        };
-        let mut raised: Option<bool> = None;
-        loop {
-            if let Some((i, steady)) = hold_role
-                && leaves(i, steady, holding_input())
-            {
-                WORKERS.fetch_sub(1, Ordering::Relaxed);
-                return;
-            }
-            let asked = Instant::now();
-            let p = next(slot);
-            if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
-                BOOSTS.fetch_add(1, Ordering::Relaxed);
-            }
-            let want = raised_now(holding_input(), raise_in_hold());
-            raised = set_own_priority(lock, mark, raised, want, |normal| {
-                set_own_thread_priority(normal);
-            });
-            let began = Instant::now();
-            BUSY.fetch_add(1, Ordering::Relaxed);
-            {
-                // If the compiler crashes in here this thread never
-                // returns: `lost` accounts for what follows for it.
-                let _compile = Compile::begin(slot, &p);
-                let _making = Making::new(&p.maker, worker_id(slot));
-                p.make();
-            }
-            BUSY.fetch_sub(1, Ordering::Relaxed);
-            raised = after_made(lock, mark, raised);
-            let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-            WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-            WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-            finished();
-        }
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "host pipeline workers: one not started");
-        false
-    } else {
-        WORKERS.fetch_add(1, Ordering::Relaxed);
-        true
-    }
-}
-
 /// Workers a waiting thread can raise ([`boost_maker`]); any past these
 /// keep their own priority throughout.
 const BOOSTABLE: usize = 64;
@@ -2503,6 +2437,81 @@ impl Drop for Making<'_> {
     }
 }
 
+/// Starts one pipeline worker. A worker the driver's compiler crashes under
+/// never returns (see [`guard_start`]): `lost` replaces it with one of
+/// these.
+fn spawn_worker() -> bool {
+    spawn_worker_slot(None)
+}
+
+fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
+    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+    let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
+    if let Some(stack) = worker_stack() {
+        builder = builder.stack_size(stack);
+    }
+    let spawned = builder.spawn(move || {
+        WORKER_SLOT.set(slot);
+        register_worker(slot);
+        // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a worker past
+        // them (a replacement for one the compiler crashed under, [`lost`])
+        // has its own, which no waiter raises by.
+        let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
+        let (lock, mark) = match (PRIORITY_LOCKS.get(slot), BOOSTED.get(slot)) {
+            (Some(lock), Some(mark)) => (lock, mark),
+            _ => (&spare.0, &spare.1),
+        };
+        let mut raised: Option<bool> = None;
+        loop {
+            if let Some((i, steady)) = hold_role
+                && leaves(i, steady, holding_input())
+            {
+                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            let asked = Instant::now();
+            let p = next(slot);
+            // A draw asked for it before this worker took it: raised from the
+            // start, and set back after it ([`after_made`]).
+            if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
+                BOOSTS.fetch_add(1, Ordering::Relaxed);
+            }
+            // Below the title's own threads (loading, recording), but not
+            // while it is held at its menu, where it has little to do
+            // ([`raise_in_hold`]); not over a raise a waiter made meanwhile
+            // ([`set_own_priority`]).
+            let want = raised_now(holding_input(), raise_in_hold());
+            raised = set_own_priority(lock, mark, raised, want, |normal| {
+                set_own_thread_priority(normal);
+            });
+            let began = Instant::now();
+            BUSY.fetch_add(1, Ordering::Relaxed);
+            {
+                // Cleared however `make` ends: no stale maker for a waiter
+                // to raise. If the compiler crashes in here this thread never
+                // returns: `lost` accounts for what follows for it.
+                let _making = Making::new(&p.maker, worker_id(slot));
+                let _compile = Compile::begin(slot, &p);
+                p.make();
+            }
+            BUSY.fetch_sub(1, Ordering::Relaxed);
+            // Raised by a waiter: only the worker sets itself back, at its
+            // next pipeline ([`after_made`]).
+            raised = after_made(lock, mark, raised);
+            let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+            WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+            WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+            finished();
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "host pipeline workers: one not started");
+        false
+    } else {
+        WORKERS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
 /// The workers' time since the start, in ns: waiting for a pipeline to
 /// make, and making them (of which the translations' and the host's are
 /// `TRANSLATION_NS` and the blobs' counts). Read by [`say_drained`].
