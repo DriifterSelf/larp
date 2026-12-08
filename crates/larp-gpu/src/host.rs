@@ -14326,7 +14326,10 @@ fn resolve_swapchain_buffers(
     } else if dlssfg_asked > 0 {
         4
     } else if let Some(n) = explicit_override {
-        n
+        // The override may ask for more than the pacer needs, never less:
+        // with the pacer on, fewer than `in flight + 2` buffers is the
+        // starved flip queue this path exists to avoid.
+        latency_cap.map_or(n, |lat| n.max((lat as u32 + 2).min(4)))
     } else if reflex_unpaced || latency_cap.is_some() {
         // One buffer per frame in flight, one on screen, one to draw into.
         latency_cap.map_or(3, |lat| (lat as u32 + 2).clamp(3, 4))
@@ -14362,13 +14365,23 @@ fn buffers() -> u32 {
     let slfg_buffers = crate::slfg::ready().then(crate::slfg::buffers);
     let dlssfg_asked = crate::dlssfg::asked_count();
     let reflex_unpaced = !crate::reflex::sleep_enabled();
-    resolve_swapchain_buffers(
-        slfg_buffers,
-        dlssfg_asked,
-        swapchain_buffers_override(),
-        reflex_unpaced,
-        max_frame_latency(),
-    )
+    let asked = swapchain_buffers_override();
+    let buffers = resolve_swapchain_buffers(slfg_buffers, dlssfg_asked, asked, reflex_unpaced, max_frame_latency());
+    if slfg_buffers.is_none()
+        && dlssfg_asked == 0
+        && let Some(asked) = asked
+        && asked < buffers
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                asked,
+                buffers,
+                "swap chain: LARP_SWAPCHAIN_BUFFERS is below what the frame-latency pacer needs (frames in flight + 2) and was raised (said once)"
+            );
+        });
+    }
+    buffers
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -19370,7 +19383,14 @@ mod present_pacer_tests {
             );
             assert_eq!(resolve_swapchain_buffers(None, 0, None, false, Some(cap)), cap as u32 + 2);
         }
-        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, Some(1)), 2);
+        // An override below what the pacer needs is raised to it (cap + 2);
+        // with the pacer off it is taken as given.
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, Some(1)), 3);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, Some(2)), 4);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(3), true, Some(2)), 4);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(4), true, Some(1)), 4);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), false, None), 2);
+        assert_eq!(resolve_swapchain_buffers(None, 0, Some(2), true, None), 2);
         assert_eq!(resolve_swapchain_buffers(None, 1, Some(2), true, Some(1)), 4);
         assert_eq!(resolve_swapchain_buffers(Some(5), 1, Some(2), true, Some(1)), 5);
         assert_eq!(parse_swapchain_buffers(Some("3")), Some(3));
