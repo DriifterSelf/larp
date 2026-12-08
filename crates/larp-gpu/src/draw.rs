@@ -3169,7 +3169,7 @@ impl State {
     /// [`State::prepare_for`] when the caller has already resolved `p` and
     /// validated its kind (avoids repeating `is_skipped` and `host_pipeline`
     /// lookups on the indirect path).
-    fn prepare_with(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> bool {
+    fn prepare_with(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> Prepare {
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
