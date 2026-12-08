@@ -1346,6 +1346,14 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
+    /// Last frame a [`PLACED_TEXTURES`] resource was looked up, viewed, or touched.
+    last_used_frame: std::sync::atomic::AtomicU64,
+    /// True once memory backing this [`PLACED_TEXTURES`] entry was remapped.
+    remapped: std::sync::atomic::AtomicBool,
+    /// True once selected for eviction from [`PLACED_TEXTURES`].
+    evicted: std::sync::atomic::AtomicBool,
+    /// Active [`PlacedPin`] guards held by staged views in `descriptor::stage`.
+    stage_pins: std::sync::atomic::AtomicU32,
     /// Its contents come from the title's events (`crate::texevents`). Its
     /// host copy is filled whole from title memory when it is made (the
     /// last event left the memory as it is) and again at each event (an
@@ -1450,11 +1458,19 @@ fn evented_from_creation(this: This, kind: Creation) {
     }
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
+    let frame = crate::frame::current();
     let placed: Vec<usize> = PLACED_TEXTURES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
+        .filter_map(|(_, &p)| {
+            let this = p as This;
+            if resource(this).host.evicted.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            touch_placed(this, frame);
+            Some(p)
+        })
         .collect();
     for p in placed {
         let p = p as This;
@@ -1686,7 +1702,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        if !make
+            || r.host.refused.load(Relaxed)
+            || r.host.evicted.load(std::sync::atomic::Ordering::Acquire)
+        {
             return None;
         }
         let clear = r
@@ -2218,10 +2237,9 @@ fn shape_of(
     [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
 }
 
-/// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory lines.
+/// How many textures placed in title memory currently have an active resource.
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed) as u64
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -2621,6 +2639,10 @@ fn new_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
+            last_used_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            remapped: std::sync::atomic::AtomicBool::new(false),
+            evicted: std::sync::atomic::AtomicBool::new(false),
+            stage_pins: std::sync::atomic::AtomicU32::new(0),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
@@ -2635,7 +2657,6 @@ impl Drop for Resource {
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
-            crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -2660,6 +2681,8 @@ impl Drop for Resource {
                     }
                 }
             }
+            let released_addr = (!matches!(self.backing, Backing::Handle(_))).then(|| self.data() as u64);
+            crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast(), released_addr);
         }
         let made = self
             .host
@@ -3041,14 +3064,20 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
         let host = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
-    // Kept for the run ([`PLACED_TEXTURES`]).
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &r)| r)
-        .collect();
-    let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
+    let frame = crate::frame::current();
+    let mut found: Vec<AtAddress> = {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+            .filter_map(|(_, &r)| {
+                let this = r as This;
+                if resource(this).host.evicted.load(std::sync::atomic::Ordering::Acquire) {
+                    return None;
+                }
+                touch_placed(this, frame);
+                Some(at(this, true))
+            })
+            .collect()
+    };
     // Under the table's lock: a texture leaves it before it is freed.
     let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
@@ -3133,11 +3162,19 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
+    let frame = crate::frame::current();
     let placed: Vec<usize> = PLACED_TEXTURES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
+        .filter_map(|(_, &p)| {
+            let this = p as This;
+            if resource(this).host.evicted.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            touch_placed(this, frame);
+            Some(p)
+        })
         .collect();
     for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
         let _ = write!(out, "; for placed views {}", one(p as This));
@@ -3218,11 +3255,261 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 /// Textures the title placed in its own memory and views without a
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
-/// address, made the first time a draw reads one.
-/// The resource is kept for the run (views and lists name its address),
-/// and so is its host texture once made.
+/// address, made the first time a draw reads one, and evicted once idle or
+/// unmapped and no longer referenced by any live slot, flight, or stage pin.
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+const PLACED_IDLE_FRAMES: u64 = 300;
+const PLACED_UNMAPPED_IDLE_FRAMES: u64 = 8;
+const PLACED_PRESSURE_CAP: usize = 4096;
+const PLACED_PRESSURE_IDLE_FRAMES: u64 = 60;
+const PLACED_RETIRE_GRACE_MS: u64 = 1000;
+
+static PLACED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLACED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PLACED_MIN_ADDR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static PLACED_MAX_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLACED_MAX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RETIRED_PLACED: std::sync::Mutex<Vec<(u64, u64, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// RAII pin keeping a [`PLACED_TEXTURES`] entry from being swept while staged
+/// in a descriptor cache (`descriptor::stage::Kept`).
+pub(crate) struct PlacedPin(usize);
+
+impl Drop for PlacedPin {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            resource(self.0 as This)
+                .host
+                .stage_pins
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn pin_placed(this: This) -> Option<PlacedPin> {
+    use std::sync::atomic::Ordering;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if !r.host.placed.load(Ordering::Relaxed) {
+        return None;
+    }
+    r.host.stage_pins.fetch_add(1, Ordering::SeqCst);
+    if r.host.evicted.load(Ordering::SeqCst) {
+        r.host.stage_pins.fetch_sub(1, Ordering::Release);
+        return None;
+    }
+    touch_placed(this, crate::frame::current());
+    Some(PlacedPin(this as usize))
+}
+
+#[inline]
+fn touch_placed(this: This, frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = resource(this);
+    if r.host.last_used_frame.load(Relaxed) != frame {
+        r.host.last_used_frame.store(frame, Relaxed);
+    }
+}
+
+pub(crate) fn has_live_texture_at(address: u64) -> bool {
+    let has_placed = {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+            .any(|(_, &p)| !resource(p as This).host.evicted.load(std::sync::atomic::Ordering::Acquire))
+    };
+    if has_placed {
+        return true;
+    }
+    if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
+        return true;
+    }
+    ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address)
+}
+
+/// Marks placed textures overlapping `[at, at + len)` as backed by remapped title memory.
+pub(crate) fn placed_memory_remapped(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Acquire;
+    if len == 0 || PLACED_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let at = at as u64;
+    let end = at.saturating_add(len as u64);
+    if end <= PLACED_MIN_ADDR.load(Acquire) || at >= PLACED_MAX_END.load(Acquire) {
+        return;
+    }
+    let search_start = at.saturating_sub(PLACED_MAX_BYTES.load(Acquire));
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    for (&(addr, desc), &ptr) in map.range((search_start, [0; 14])..(end, [0; 14])) {
+        let size = placed_bytes(&desc).unwrap_or(1).max(1);
+        if addr < end && addr.saturating_add(size) > at {
+            resource(ptr as This)
+                .host
+                .remapped
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn reap_retired_placed(finished: u64, now_ms: u64) {
+    let mut ready = Vec::new();
+    {
+        let mut retired = RETIRED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < retired.len() {
+            let (started, evicted_ms, ptr) = retired[i];
+            if finished >= started && now_ms >= evicted_ms.saturating_add(PLACED_RETIRE_GRACE_MS) {
+                retired.swap_remove(i);
+                ready.push(ptr);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for ptr in ready {
+        // SAFETY: `ptr` was removed from `PLACED_TEXTURES` and `TEXTURES`, `PLACED_EPOCH`
+        // invalidated TLS caches, its host copy was retired, and the GPU grace period elapsed.
+        unsafe {
+            drop(Box::from_raw(ptr as *mut Resource));
+        }
+    }
+}
+
+/// Evicts unreferenced idle/remapped entries from [`PLACED_TEXTURES`] and reaps
+/// previously evicted resources once past the grace period.
+pub(crate) fn sweep_placed() {
+    sweep_placed_at(crate::frame::current(), crate::host::now_ms(), crate::host::finished());
+}
+
+fn sweep_placed_at(frame: u64, now_ms: u64, finished: u64) {
+    use std::sync::atomic::Ordering;
+    reap_retired_placed(finished, now_ms);
+    if frame == 0 || PLACED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut to_retire = Vec::new();
+    let mut evicted_ptrs = Vec::new();
+    {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let normal_idle = if map.len() > PLACED_PRESSURE_CAP {
+            PLACED_PRESSURE_IDLE_FRAMES
+        } else {
+            PLACED_IDLE_FRAMES
+        };
+        let mut evicted_keys = Vec::new();
+        for (&(address, desc), &ptr) in map.iter() {
+            let this = ptr as This;
+            let r = resource(this);
+            let last_used = r.host.last_used_frame.load(Ordering::Relaxed);
+            let remapped = r.host.remapped.load(Ordering::Relaxed);
+            let idle_limit = if remapped {
+                PLACED_UNMAPPED_IDLE_FRAMES
+            } else {
+                normal_idle
+            };
+            if frame <= last_used || frame - last_used < idle_limit {
+                continue;
+            }
+            if r.host.stage_pins.load(Ordering::Acquire) != 0 || addressed.contains_key(&address) {
+                continue;
+            }
+            let Ok(mut made) = r.host.made.try_lock() else {
+                continue;
+            };
+            let unreferenced = match made.as_ref() {
+                None => true,
+                Some((host, twin)) => {
+                    std::sync::Arc::strong_count(host) == 1
+                        && twin.as_ref().is_none_or(|t| std::sync::Arc::strong_count(t) == 1)
+                        && crate::host::references(&host.texture) == 1
+                        && twin
+                            .as_ref()
+                            .is_none_or(|t| crate::host::references(&t.colour.texture) == 1)
+                }
+            };
+            if !unreferenced {
+                continue;
+            }
+            r.host.evicted.store(true, Ordering::SeqCst);
+            if r.host.stage_pins.load(Ordering::SeqCst) != 0 {
+                r.host.evicted.store(false, Ordering::Release);
+                continue;
+            }
+            if let Some(m) = made.take() {
+                to_retire.push(m);
+            }
+            evicted_keys.push((address, desc));
+            evicted_ptrs.push(ptr);
+        }
+        drop(addressed);
+        if !evicted_keys.is_empty() {
+            PLACED_EPOCH.fetch_add(1, Ordering::Release);
+            for key in &evicted_keys {
+                map.remove(key);
+            }
+            PLACED_COUNT.store(map.len(), Ordering::Release);
+            if map.is_empty() {
+                PLACED_MIN_ADDR.store(u64::MAX, Ordering::Release);
+                PLACED_MAX_END.store(0, Ordering::Release);
+                PLACED_MAX_BYTES.store(0, Ordering::Release);
+            } else {
+                let min_a = map.keys().next().map_or(u64::MAX, |(a, _)| *a);
+                let mut max_e = 0u64;
+                let mut max_b = 0u64;
+                for &(a, d) in map.keys() {
+                    let b = placed_bytes(&d).unwrap_or(1).max(1);
+                    max_b = max_b.max(b);
+                    max_e = max_e.max(a.saturating_add(b));
+                }
+                PLACED_MIN_ADDR.store(min_a, Ordering::Release);
+                PLACED_MAX_END.store(max_e, Ordering::Release);
+                PLACED_MAX_BYTES.store(max_b, Ordering::Release);
+            }
+        }
+    }
+    for (host, twin) in to_retire {
+        crate::host::retire(host);
+        if let Some(t) = twin {
+            crate::host::retire(t);
+        }
+    }
+    if !evicted_ptrs.is_empty() {
+        {
+            let mut all = textures();
+            for &ptr in &evicted_ptrs {
+                all.remove(&ptr);
+            }
+        }
+        let started = crate::host::started();
+        for &ptr in &evicted_ptrs {
+            let r = resource(ptr as This);
+            if !fills(&r.desc) {
+                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let at = r.data() as u64;
+                if targets.get(&at) == Some(&ptr) {
+                    targets.remove(&at);
+                    object_changed(at);
+                }
+            }
+            let at = (!matches!(r.backing, Backing::Handle(_))).then(|| r.data() as u64);
+            crate::texevents::object_released(ptr as This, at);
+        }
+        let mut retired = RETIRED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+        for ptr in evicted_ptrs {
+            retired.push((started, now_ms, ptr));
+        }
+    }
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3340,19 +3627,39 @@ const TEXTURE_AT_TLS_MAX: usize = 16_384;
 struct TextureAtCache {
     entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
     max: usize,
+    epoch: u64,
 }
 
 impl TextureAtCache {
     fn new(max: usize) -> Self {
-        Self { entries: crate::host::FastMap::default(), max }
+        Self {
+            entries: crate::host::FastMap::default(),
+            max,
+            epoch: 0,
+        }
     }
 
+    #[cfg(test)]
     fn get_or_insert_with(
         &mut self,
         address: u64,
         key: [u32; 14],
         lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
     ) -> Option<usize> {
+        self.get_or_insert_with_epoch(0, address, key, lookup)
+    }
+
+    fn get_or_insert_with_epoch(
+        &mut self,
+        epoch: u64,
+        address: u64,
+        key: [u32; 14],
+        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
+    ) -> Option<usize> {
+        if self.epoch != epoch {
+            self.entries.clear();
+            self.epoch = epoch;
+        }
         if let Some(&r) = self.entries.get(&(address, key)) {
             return Some(r);
         }
@@ -3370,9 +3677,7 @@ impl TextureAtCache {
 ///
 /// With `LARP_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
 /// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
-/// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
-/// `BTreeMap` on repeated draws. `PLACED_TEXTURES` is append-only for the
-/// lifetime of the process, so cached non-null pointers remain valid for the run.
+/// locally and checks [`PLACED_EPOCH`] to invalidate safely upon sweep eviction.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
@@ -3394,26 +3699,52 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    let frame = crate::frame::current();
     if !texture_at_cache_on() {
-        return texture_at_table(address, &key);
+        let found = texture_at_table(address, &key);
+        if let Some(p) = found {
+            touch_placed(p, frame);
+        }
+        return found;
     }
+    let epoch = PLACED_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     thread_local! {
         static SEEN: std::cell::RefCell<TextureAtCache> =
             std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
     }
-    SEEN.with(|s| {
-        s.borrow_mut()
-            .get_or_insert_with(address, key, |a, k| texture_at_table(a, k).map(|p| p as usize))
-            .map(|r| r as This)
-    })
+    let found = SEEN.with(|s| {
+        let mut cache = s.borrow_mut();
+        let ptr = cache.get_or_insert_with_epoch(epoch, address, key, |a, k| {
+            texture_at_table(a, k).map(|p| p as usize)
+        })?;
+        let this = ptr as This;
+        if resource(this).host.evicted.load(std::sync::atomic::Ordering::Acquire) {
+            cache.entries.remove(&(address, key));
+            drop(cache);
+            return texture_at_table(address, &key);
+        }
+        Some(this)
+    });
+    if let Some(p) = found {
+        touch_placed(p, frame);
+    }
+    found
 }
 
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
 /// canonicalized `desc` from [`placed_desc_key`]).
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let frame = crate::frame::current();
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+        let this = r as This;
+        let res = resource(this);
+        if !res.host.evicted.load(std::sync::atomic::Ordering::Acquire) {
+            res.host.remapped.store(false, std::sync::atomic::Ordering::Relaxed);
+            touch_placed(this, frame);
+            return Some(this);
+        }
+        map.remove(&(address, *desc));
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3435,11 +3766,15 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    PLACED_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+    PLACED_MIN_ADDR.fetch_min(address, std::sync::atomic::Ordering::Release);
+    let bytes = placed_bytes(desc).unwrap_or(1).max(1);
+    PLACED_MAX_BYTES.fetch_max(bytes, std::sync::atomic::Ordering::Release);
+    PLACED_MAX_END.fetch_max(address.saturating_add(bytes), std::sync::atomic::Ordering::Release);
     crate::texture::placed_in_host_written(address, desc);
-    resource(out)
-        .host
-        .placed
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = resource(out);
+    r.host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+    r.host.last_used_frame.store(frame, std::sync::atomic::Ordering::Relaxed);
     // Views placed at the memory of the title's own object there show what
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
@@ -3770,6 +4105,125 @@ mod texture_at_cache_tests {
         );
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(misses, 5);
+    }
+
+    #[test]
+    fn texture_at_cache_epoch_invalidates_tls_entries() {
+        let mut cache = TextureAtCache::new(8);
+        let mut desc = [0u32; 14];
+        desc[0] = 3;
+        let key = placed_desc_key(&desc);
+
+        let mut lookups = 0u32;
+        assert_eq!(
+            cache.get_or_insert_with_epoch(1, 0x4000, key, |_, _| {
+                lookups += 1;
+                Some(0xA001)
+            }),
+            Some(0xA001)
+        );
+        // Same epoch hits cache without lookup.
+        assert_eq!(
+            cache.get_or_insert_with_epoch(1, 0x4000, key, |_, _| {
+                lookups += 1;
+                Some(0xDEAD)
+            }),
+            Some(0xA001)
+        );
+        assert_eq!(lookups, 1);
+
+        // Epoch increment invalidates prior cached entries cleanly.
+        assert_eq!(
+            cache.get_or_insert_with_epoch(2, 0x4000, key, |_, _| {
+                lookups += 1;
+                Some(0xB002)
+            }),
+            Some(0xB002)
+        );
+        assert_eq!(lookups, 2);
+    }
+
+    #[test]
+    fn placed_textures_eviction_guards_pinned_and_addressed_and_frees_idle() {
+        use std::sync::atomic::Ordering;
+        let desc = ResourceDesc {
+            dimension: 3, // Texture2D
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 87, // DXGI_FORMAT_B8G8R8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let mut raw_desc = [0u32; 14];
+        unsafe { raw_desc.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(desc) };
+        let key = placed_desc_key(&raw_desc);
+        let address = 0x5555_0000_u64;
+
+        let boxed = new_resource(
+            desc,
+            HeapProperties {
+                kind: 0,
+                cpu_pages: 0,
+                pool: 0,
+                creation_nodes: 0,
+                visible_nodes: 0,
+            },
+            0,
+            Backing::Address(address as *mut u8),
+            0,
+            std::ptr::null(),
+            &[],
+        );
+        let ptr = Box::into_raw(boxed) as usize;
+        let this = ptr as This;
+        resource(this).host.placed.store(true, Ordering::Relaxed);
+        resource(this).host.last_used_frame.store(100, Ordering::Relaxed);
+
+        {
+            let mut map = PLACED_TEXTURES.lock().unwrap();
+            map.insert((address, key), ptr);
+            PLACED_COUNT.store(map.len(), Ordering::Release);
+            PLACED_MIN_ADDR.fetch_min(address, Ordering::Release);
+            PLACED_MAX_BYTES.fetch_max(4096, Ordering::Release);
+            PLACED_MAX_END.fetch_max(address + 4096, Ordering::Release);
+        }
+        let epoch_before = PLACED_EPOCH.load(Ordering::Acquire);
+
+        // Guard 1: stage_pins blocks eviction even when idle past threshold.
+        let pin = pin_placed(this).expect("live placed texture must pin");
+        sweep_placed_at(100 + PLACED_IDLE_FRAMES + 10, 5000, u64::MAX);
+        assert!(PLACED_TEXTURES.lock().unwrap().contains_key(&(address, key)));
+        drop(pin);
+
+        // Guard 2: ADDRESSED entry at the same address blocks eviction.
+        ADDRESSED.lock().unwrap().entry(address).or_default().push(0x9999);
+        sweep_placed_at(100 + PLACED_IDLE_FRAMES + 10, 5000, u64::MAX);
+        assert!(PLACED_TEXTURES.lock().unwrap().contains_key(&(address, key)));
+        ADDRESSED.lock().unwrap().remove(&address);
+
+        // Remap within [address, address + 4096) lowers threshold to PLACED_UNMAPPED_IDLE_FRAMES.
+        touch_placed(this, 500);
+        placed_memory_remapped(address as usize, 4096);
+        assert!(resource(this).host.remapped.load(Ordering::Relaxed));
+
+        // Frame 505: remapped idle < 8 -> kept.
+        sweep_placed_at(505, 5000, u64::MAX);
+        assert!(PLACED_TEXTURES.lock().unwrap().contains_key(&(address, key)));
+
+        // Frame 510: unreferenced + remapped idle >= 8 -> evicted and epoch bumped.
+        sweep_placed_at(510, 6000, u64::MAX);
+        assert!(!PLACED_TEXTURES.lock().unwrap().contains_key(&(address, key)));
+        assert!(PLACED_EPOCH.load(Ordering::Acquire) > epoch_before);
+        assert!(resource(this).host.evicted.load(Ordering::Acquire));
+
+        // Reap deferred Box<Resource> once grace interval elapses.
+        sweep_placed_at(520, 6000 + PLACED_RETIRE_GRACE_MS + 1, crate::host::started());
+        assert!(RETIRED_PLACED.lock().unwrap().is_empty());
     }
 }
 

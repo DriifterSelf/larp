@@ -17,7 +17,7 @@ struct Views {
     /// once for the GPU, once 0x600000000 lower for its decoder), and the
     /// write guards must guard every address a block shows at
     /// ([`aliases_of_block`]).
-    by_bytes: BTreeMap<(usize, u64), BTreeSet<usize>>,
+    by_bytes: BTreeMap<(usize, u64), Aliases>,
 }
 
 static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
@@ -36,12 +36,239 @@ impl Views {
             let key = (section, offset + (i * ALIAS_BLOCK) as u64);
             let address = at + i * ALIAS_BLOCK;
             if add {
-                self.by_bytes.entry(key).or_default().insert(address);
+                match self.by_bytes.get_mut(&key) {
+                    Some(set) => {
+                        set.insert(address);
+                    }
+                    None => {
+                        self.by_bytes.insert(key, Aliases::One(address));
+                    }
+                }
             } else if let Some(set) = self.by_bytes.get_mut(&key) {
-                set.remove(&address);
+                set.remove(address);
                 if set.is_empty() {
                     self.by_bytes.remove(&key);
                 }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Aliases {
+    One(usize),
+    Small([usize; 4], u8),
+    Many(BTreeSet<usize>),
+}
+
+impl Aliases {
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Small(_, len) => *len as usize,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Small(_, 0))
+    }
+
+    fn contains(&self, addr: usize) -> bool {
+        match self {
+            Self::One(a) => *a == addr,
+            Self::Small(arr, len) => arr[..*len as usize].binary_search(&addr).is_ok(),
+            Self::Many(set) => set.contains(&addr),
+        }
+    }
+
+    fn iter(&self) -> AliasesIter<'_> {
+        match self {
+            Self::One(a) => AliasesIter::One(std::iter::once(*a)),
+            Self::Small(arr, len) => AliasesIter::Small(arr[..*len as usize].iter()),
+            Self::Many(set) => AliasesIter::Many(set.iter()),
+        }
+    }
+
+    fn insert(&mut self, addr: usize) -> bool {
+        match self {
+            Self::One(a) => {
+                if *a == addr {
+                    return false;
+                }
+                let next = if addr < *a {
+                    Self::Small([addr, *a, 0, 0], 2)
+                } else {
+                    Self::Small([*a, addr, 0, 0], 2)
+                };
+                *self = next;
+                true
+            }
+            Self::Small(arr, len) => {
+                let n = *len as usize;
+                if n == 0 {
+                    *self = Self::One(addr);
+                    return true;
+                }
+                match arr[..n].binary_search(&addr) {
+                    Ok(_) => false,
+                    Err(pos) => {
+                        if n < 4 {
+                            arr.copy_within(pos..n, pos + 1);
+                            arr[pos] = addr;
+                            *len += 1;
+                        } else {
+                            let mut set = BTreeSet::from(*arr);
+                            set.insert(addr);
+                            *self = Self::Many(set);
+                        }
+                        true
+                    }
+                }
+            }
+            Self::Many(set) => set.insert(addr),
+        }
+    }
+
+    fn remove(&mut self, addr: usize) -> bool {
+        match self {
+            Self::One(a) => {
+                if *a == addr {
+                    *self = Self::Small([0; 4], 0);
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Small(arr, len) => {
+                let n = *len as usize;
+                match arr[..n].binary_search(&addr) {
+                    Err(_) => false,
+                    Ok(pos) => {
+                        arr.copy_within(pos + 1..n, pos);
+                        arr[n - 1] = 0;
+                        let new_n = n - 1;
+                        if new_n == 1 {
+                            *self = Self::One(arr[0]);
+                        } else {
+                            *len = new_n as u8;
+                        }
+                        true
+                    }
+                }
+            }
+            Self::Many(set) => {
+                if !set.remove(&addr) {
+                    return false;
+                }
+                if set.len() <= 4 {
+                    let mut arr = [0usize; 4];
+                    let mut n = 0;
+                    for &v in set.iter() {
+                        arr[n] = v;
+                        n += 1;
+                    }
+                    *self = if n == 1 {
+                        Self::One(arr[0])
+                    } else {
+                        Self::Small(arr, n as u8)
+                    };
+                }
+                true
+            }
+        }
+    }
+}
+
+enum AliasesIter<'a> {
+    One(std::iter::Once<usize>),
+    Small(std::slice::Iter<'a, usize>),
+    Many(std::collections::btree_set::Iter<'a, usize>),
+}
+
+impl Iterator for AliasesIter<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::One(it) => it.next(),
+            Self::Small(it) => it.next().copied(),
+            Self::Many(it) => it.next().copied(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod aliases_tests {
+    use super::*;
+
+    fn as_vec(a: &Aliases) -> Vec<usize> {
+        a.iter().collect()
+    }
+
+    #[test]
+    fn aliases_insert_remove_promotion_demotion_parity() {
+        let mut a = Aliases::One(30);
+        assert!(matches!(a, Aliases::One(30)));
+        assert_eq!(a.len(), 1);
+        assert!(!a.is_empty());
+        assert!(a.contains(30));
+        assert!(!a.insert(30));
+
+        assert!(a.insert(10));
+        assert!(matches!(a, Aliases::Small([10, 30, 0, 0], 2)));
+        assert!(a.insert(40));
+        assert!(a.insert(20));
+        assert_eq!(as_vec(&a), vec![10, 20, 30, 40]);
+        assert!(!a.insert(20));
+
+        assert!(a.insert(25));
+        assert!(matches!(a, Aliases::Many(_)));
+        assert_eq!(a.len(), 5);
+        assert_eq!(as_vec(&a), vec![10, 20, 25, 30, 40]);
+        assert!(a.insert(5));
+        assert_eq!(as_vec(&a), vec![5, 10, 20, 25, 30, 40]);
+
+        assert!(!a.remove(999));
+        assert!(a.remove(25));
+        assert!(matches!(a, Aliases::Many(_)));
+        assert!(a.remove(5));
+        assert!(matches!(a, Aliases::Small([10, 20, 30, 40], 4)));
+        assert_eq!(as_vec(&a), vec![10, 20, 30, 40]);
+
+        assert!(a.remove(20));
+        assert!(a.remove(40));
+        assert_eq!(as_vec(&a), vec![10, 30]);
+        assert!(a.remove(10));
+        assert!(matches!(a, Aliases::One(30)));
+        assert!(a.remove(30));
+        assert!(a.is_empty());
+        assert_eq!(a.len(), 0);
+        assert!(as_vec(&a).is_empty());
+
+        assert!(a.insert(77));
+        assert!(matches!(a, Aliases::One(77)));
+    }
+
+    #[test]
+    fn aliases_matches_btreeset_across_mixed_operations() {
+        let mut model = BTreeSet::new();
+        let mut a = Aliases::Small([0; 4], 0);
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        for _ in 0..500 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let val = ((state >> 32) as usize) % 12;
+            let op = (state >> 24) & 3;
+            if op < 2 {
+                assert_eq!(a.insert(val), model.insert(val));
+            } else {
+                assert_eq!(a.remove(val), model.remove(&val));
+            }
+            assert_eq!(a.len(), model.len());
+            assert_eq!(a.is_empty(), model.is_empty());
+            assert_eq!(as_vec(&a), model.iter().copied().collect::<Vec<_>>());
+            for probe in 0..12 {
+                assert_eq!(a.contains(probe), model.contains(&probe));
             }
         }
     }
@@ -58,7 +285,7 @@ pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
     let key = (section, offset + (block - base) as u64);
     v.by_bytes
         .get(&key)
-        .map(|set| set.iter().copied().filter(|&a| a != block).collect())
+        .map(|set| set.iter().filter(|&a| a != block).collect())
         .unwrap_or_default()
 }
 
@@ -94,9 +321,8 @@ pub(crate) fn aliases_of_range(
         let Some(set) = v.by_bytes.get(&(section, offset + (block - base) as u64)) else {
             continue;
         };
-        if set.len() - usize::from(set.contains(&block)) < fewer_than {
+        if set.len() - usize::from(set.contains(block)) < fewer_than {
             set.iter()
-                .copied()
                 .filter(|&a| a != block)
                 .for_each(&mut each);
         }

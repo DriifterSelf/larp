@@ -35,7 +35,7 @@ fn note_shader(noted: &Mutex<Option<Noted>>, shader: &Arc<Shader>) {
         .unwrap()
         .as_mut()
         .unwrap()
-        .note(&key, &record, std::slice::from_ref(shader));
+        .note(key, &record, std::slice::from_ref(shader));
 }
 
 fn check_containers(bytes: &[u8], expected: &[&Arc<Shader>]) -> u64 {
@@ -45,9 +45,9 @@ fn check_containers(bytes: &[u8], expected: &[&Arc<Shader>]) -> u64 {
             .next()
             .expect("unexpected or duplicate shader record");
         assert_eq!(&hash.to_hex()[..16], shader.hash.as_str());
-        assert_eq!(body.len(), shader.container.len());
+        assert_eq!(body.len(), shader.container_len());
         assert!(
-            body == &*shader.container,
+            shader.with_container(|c| c == body).unwrap_or(false),
             "wrong bytes for shader {}",
             shader.hash
         );
@@ -80,8 +80,8 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
 
     note_shader(&noted, &first);
     note_shader(&noted, &second);
-    let through_first = 4 + first.container.len();
-    let fail_after = through_first + 4 + second.container.len() / 2;
+    let through_first = 4 + first.container_len();
+    let fail_after = through_first + 4 + second.container_len() / 2;
     let failed = save_to(dir, &mut disk, &noted, |path, whole, shaders| {
         assert_eq!(whole, shaders_before.len() as u64);
         let file = FailAfter {
@@ -89,11 +89,14 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
             remaining: fail_after,
         };
         let mut out = buffered_writer(file);
+        let guards: Vec<_> = shaders.iter().map(|s| s.container_guard()).collect();
         let whole = write_records(
             &mut out,
             whole,
             SHADERS_TAG,
-            shaders.iter().map(|shader| &*shader.container),
+            guards
+                .iter()
+                .map(|g| g.as_deref().expect("test shaders retain container")),
         )?;
         out.flush()?;
         Ok(whole)
@@ -142,7 +145,7 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
 
 fn save_draws(dir: &Path, disk: &mut Option<Disk>, keys: &[&str]) {
     let noted = Mutex::new(Some(Noted {
-        fresh_drawn: keys.iter().map(|key| key.to_string()).collect(),
+        fresh_drawn: keys.iter().map(|key| PipelineKey::parse(key).unwrap()).collect(),
         ..Noted::default()
     }));
     save_to(dir, disk, &noted, append_shaders).unwrap().unwrap();
@@ -211,13 +214,15 @@ fn drawn_recovery_preserves_unfamiliar_unterminated_records() {
 fn quad_append_keeps_keys_separate_across_restarts() {
     const A: &str = "0123456789abcdef0123456789abcdef";
     const B: &str = "fedcba9876543210fedcba9876543210";
+    let key_a = PipelineKey::parse(A).unwrap();
+    let key_b = PipelineKey::parse(B).unwrap();
     for ending in ["", "\n", "\r\n"] {
         let scratch = TestDir::new();
         let dir = scratch.0.as_path();
         let path = dir.join(QUADS_FILE);
         fs::write(&path, format!("{A}{ending}")).unwrap();
         let noted = Mutex::new(Some(Noted {
-            fresh_quads: vec![A.into(), B.into()],
+            fresh_quads: vec![key_a, key_b],
             ..Default::default()
         }));
         save_to(dir, &mut None, &noted, append_shaders)
@@ -226,7 +231,7 @@ fn quad_append_keeps_keys_separate_across_restarts() {
 
         assert_eq!(
             read_key_file(dir, QUADS_FILE),
-            HashSet::from([A.into(), B.into()])
+            HashSet::from([key_a, key_b])
         );
         let separator = if ending.is_empty() { "\n" } else { ending };
         assert_eq!(
@@ -242,8 +247,9 @@ fn quad_retry_after_a_partial_line_keeps_the_next_batch_readable() {
     let dir = scratch.0.as_path();
     let path = dir.join(QUADS_FILE);
     let key = "0123456789abcdef0123456789abcdef";
+    let parsed = PipelineKey::parse(key).unwrap();
     let noted = Mutex::new(Some(Noted {
-        fresh_quads: vec![key.into()],
+        fresh_quads: vec![parsed],
         ..Default::default()
     }));
     let mut disk = Some(Disk::read(dir).unwrap());
@@ -261,17 +267,17 @@ fn quad_retry_after_a_partial_line_keeps_the_next_batch_readable() {
     save_to(dir, &mut disk, &noted, append_shaders)
         .unwrap()
         .unwrap();
-    assert!(read_key_file(dir, QUADS_FILE).contains(key));
+    assert!(read_key_file(dir, QUADS_FILE).contains(&parsed));
 }
 
 #[test]
 fn new_and_empty_quad_files_start_with_the_first_key() {
     let scratch = TestDir::new();
     let path = scratch.0.join(QUADS_FILE);
-    let keys = ["first".to_owned(), "second".to_owned()];
+    let keys = [PipelineKey([0x11; 16]), PipelineKey([0x22; 16])];
     append_quads(&path, &keys).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{}\n{}\n", keys[0], keys[1]));
     fs::write(&path, "").unwrap();
     append_quads(&path, &keys).unwrap();
-    assert_eq!(fs::read_to_string(path).unwrap(), "first\nsecond\n");
+    assert_eq!(fs::read_to_string(path).unwrap(), format!("{}\n{}\n", keys[0], keys[1]));
 }

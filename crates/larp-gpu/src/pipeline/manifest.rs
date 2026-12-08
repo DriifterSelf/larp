@@ -190,10 +190,9 @@ pub(crate) fn mode() -> Mode {
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
-pub(crate) fn expected(key: &str) -> Option<String> {
+pub(crate) fn expected(key: super::PipelineKey) -> Option<String> {
     let loaded = MANIFEST.get()?;
-    let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
+    let name = *state(loaded).entries.get(&key.0)?;
     Some(to_hex(&name))
 }
 
@@ -203,47 +202,55 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// static sampler places (`run_own`, `super::samplers::take_run_own`) is not
 /// kept either, and drops the key's entry: a later run never reads that blob,
 /// and would pass the pipeline over for an older one of another name.
-pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
+pub(crate) fn note(key: super::PipelineKey, name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
     let mut state = state(loaded);
-    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
+    if described_into_bytes(&mut state.entries, key.0, name.as_deref(), run_own) {
         state.dirty = true;
     }
 }
 
 /// [`note`] in `entries`; whether that changed them.
+#[cfg_attr(not(test), allow(dead_code))]
 fn described_into(entries: &mut Entries, key: &str, name: Option<&str>, run_own: bool) -> bool {
+    let Some(key) = hex16(key) else { return false };
+    described_into_bytes(entries, key, name, run_own)
+}
+
+fn described_into_bytes(entries: &mut Entries, key: [u8; 16], name: Option<&str>, run_own: bool) -> bool {
     if run_own {
-        return hex16(key).is_some_and(|key| entries.remove(&key).is_some());
+        return entries.remove(&key).is_some();
     }
-    name.is_some_and(|name| note_into(entries, key, name))
+    let Some(name) = name.and_then(hex16) else { return false };
+    entries.insert(key, name) != Some(name)
 }
 
 /// Puts `key`'s `name` in `entries`; whether that changed them.
+#[cfg(test)]
 fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
     let (Some(key), Some(name)) = (hex16(key), hex16(name)) else { return false };
     entries.insert(key, name) != Some(name)
 }
 
 /// Drops the entry of the title pipeline with `key`.
-pub(crate) fn forget(key: &str) {
-    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
+pub(crate) fn forget(key: super::PipelineKey) {
+    let Some(loaded) = MANIFEST.get() else { return };
     let mut state = state(loaded);
-    if state.entries.remove(&key).is_some() {
+    if state.entries.remove(&key.0).is_some() {
         state.dirty = true;
     }
 }
 
 /// `verify`: whether the name the pipeline with `key` was described under
 /// (`actual`) is the one the manifest has; a mismatch is counted and said.
-pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool {
+pub(crate) fn verified(key: super::PipelineKey, expected: &str, actual: Option<&str>) -> bool {
     if actual == Some(expected) {
         return true;
     }
     let n = MISMATCHED.fetch_add(1, Ordering::Relaxed);
     if n < 16 {
         tracing::warn!(
-            pipeline = key,
+            pipeline = %key,
             expected,
             actual = actual.unwrap_or("none"),
             "pipeline warm manifest: an entry names another blob than the pipeline's (LARP_WARM_MANIFEST=verify), it is replaced"

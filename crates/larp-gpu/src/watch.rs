@@ -17,7 +17,7 @@
 //! A system call writing into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -57,6 +57,132 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
 /// Mirrors `Journal::kept` so callers can skip redundant `ask_ahead` /
 /// `ask_ahead_done` work without acquiring `GUARDS` or `JOURNAL`.
 static KEPT: AtomicBool = AtomicBool::new(false);
+static JOURNAL_ASKED: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WRITTEN_MIN_PAGE: AtomicUsize = AtomicUsize::new(usize::MAX);
+static WRITTEN_MAX_PAGE: AtomicUsize = AtomicUsize::new(0);
+static PENDING_REMAPS: Mutex<Vec<(usize, usize, u64)>> = Mutex::new(Vec::new());
+
+const JOURNAL_FOUND_MAX_CAP: usize = 4096;
+
+#[inline]
+fn bump_asked(j: &mut Journal) -> u64 {
+    j.asked += 1;
+    JOURNAL_ASKED.store(j.asked, Ordering::Release);
+    j.asked
+}
+
+fn sync_written_bounds(written: &BTreeMap<usize, u64>) {
+    WRITTEN_COUNT.store(written.len(), Ordering::Release);
+    if let (Some(&min), Some(&max)) = (written.keys().next(), written.keys().next_back()) {
+        WRITTEN_MIN_PAGE.store(min, Ordering::Release);
+        WRITTEN_MAX_PAGE.store(max.saturating_add(1), Ordering::Release);
+    } else {
+        WRITTEN_MIN_PAGE.store(usize::MAX, Ordering::Release);
+        WRITTEN_MAX_PAGE.store(0, Ordering::Release);
+    }
+}
+
+fn trim_found(found: &mut Vec<usize>) {
+    if found.capacity() > JOURNAL_FOUND_MAX_CAP {
+        found.clear();
+        found.shrink_to(JOURNAL_FOUND_MAX_CAP);
+    }
+}
+
+fn queue_remapped_pages(at: usize, len: usize) {
+    if len == 0 || WRITTEN_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE);
+    if last <= WRITTEN_MIN_PAGE.load(Ordering::Acquire) || first >= WRITTEN_MAX_PAGE.load(Ordering::Acquire) {
+        return;
+    }
+    let epoch = JOURNAL_ASKED.load(Ordering::Acquire);
+    let mut pending = PENDING_REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = pending.last_mut()
+        && prev.2 == epoch
+        && prev.1 >= first
+        && prev.0 <= last
+    {
+        prev.0 = prev.0.min(first);
+        prev.1 = prev.1.max(last);
+    } else if pending.len() < JOURNAL_FOUND_MAX_CAP {
+        pending.push((first, last, epoch));
+    } else {
+        let min_f = pending.iter().map(|r| r.0).min().unwrap_or(first).min(first);
+        let max_l = pending.iter().map(|r| r.1).max().unwrap_or(last).max(last);
+        let max_e = pending.iter().map(|r| r.2).max().unwrap_or(epoch).max(epoch);
+        pending.clear();
+        pending.push((min_f, max_l, max_e));
+    }
+}
+
+fn prune_written(
+    written: &mut BTreeMap<usize, u64>,
+    remaps: &mut [(usize, usize, u64)],
+    active_shadows: &[(usize, usize, u64)],
+) {
+    if written.is_empty() {
+        return;
+    }
+    remaps.sort_unstable_by_key(|r| (r.0, r.1));
+    let mut active: Vec<(usize, usize, u64)> = active_shadows
+        .iter()
+        .copied()
+        .filter(|&(_, _, min_copied)| min_copied != u64::MAX)
+        .collect();
+    active.sort_unstable_by_key(|s| (s.0, s.1));
+
+    let mut remap_idx = 0usize;
+    let mut shadow_idx = 0usize;
+    written.retain(|&page, &mut write| {
+        while remap_idx < remaps.len() && remaps[remap_idx].1 <= page {
+            remap_idx += 1;
+        }
+        for &(f, l, remap_epoch) in &remaps[remap_idx..] {
+            if f > page {
+                break;
+            }
+            if l > page && write <= remap_epoch {
+                return false;
+            }
+        }
+        while shadow_idx < active.len() && active[shadow_idx].1 <= page {
+            shadow_idx += 1;
+        }
+        for &(f, l, min_copied) in &active[shadow_idx..] {
+            if f > page {
+                break;
+            }
+            if l > page && write > min_copied {
+                return true;
+            }
+        }
+        false
+    });
+}
+
+/// Prunes [`Journal::written`] entries superseded by remapped memory or
+/// older than all covering active watched shadows.
+pub(crate) fn prune_journal() {
+    let mut remaps = {
+        let mut pending = PENDING_REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *pending)
+        }
+    };
+    if WRITTEN_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let active = crate::shadow::watched_snapshot();
+    let mut j = journal_write();
+    prune_written(&mut j.written, &mut remaps, &active);
+    sync_written_bounds(&j.written);
+}
 
 /// Whether a submission-wide `ask_once` is currently active.
 pub(crate) fn kept() -> bool {
@@ -108,8 +234,8 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let j = &mut *j;
-    j.asked += 1;
-    j.ahead_asked = j.asked;
+    let now = bump_asked(j);
+    j.ahead_asked = now;
     j.ahead.clear();
     let mut i = 0;
     while i < pieces.len() {
@@ -279,8 +405,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let j = &mut *j;
     if j.ahead.is_empty() {
         // `ask_ahead` asked nothing (fewer than two ranges).
-        j.asked += 1;
-        j.ahead_asked = j.asked;
+        let now = bump_asked(j);
+        j.ahead_asked = now;
     }
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
@@ -337,11 +463,13 @@ pub(crate) fn wrote(at: usize, len: usize) {
     if !j.kept {
         return;
     }
-    j.asked += 1;
-    let now = j.asked;
+    let now = bump_asked(&mut j);
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.written.insert(page, now);
+    }
+    if len > 0 {
+        sync_written_bounds(&j.written);
     }
 }
 
@@ -371,7 +499,9 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
+    if j.found.len() < count {
+        j.found.resize(count, 0);
+    }
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -392,6 +522,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     calls::note(0, first, last, failed);
     if failed {
+        trim_found(&mut j.found);
         return false;
     }
     #[cfg(feature = "diagnostics")]
@@ -411,6 +542,10 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
             written.insert(page, now);
         }
     }
+    if count > 0 {
+        sync_written_bounds(written);
+    }
+    trim_found(found);
     true
 }
 
@@ -476,7 +611,9 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
             // Drop `JOURNAL.write()` before calling `guard(...)`.
         } else {
             let mut count = (last - first) * PAGE / KERNEL_PAGE;
-            j.found.resize(count.max(j.found.len()), 0);
+            if j.found.len() < count {
+                j.found.resize(count, 0);
+            }
             let mut granularity = 0;
             // SAFETY: the answer buffer holds `count` entries.
             let failed = crate::vmcalls::timed(
@@ -505,8 +642,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
                     add(C::WatchUs, started.elapsed().as_micros() as u64);
                     slow(started.elapsed().as_micros() as u64);
                 }
-                j.asked += 1;
-                let now = j.asked;
+                let now = bump_asked(j);
                 let Journal { found, written, .. } = j;
                 let mut last_page = usize::MAX;
                 for &at in &found[..count] {
@@ -516,6 +652,10 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
                         written.insert(page, now);
                     }
                 }
+                if count > 0 {
+                    sync_written_bounds(written);
+                }
+                trim_found(found);
                 return Some((
                     now,
                     written
@@ -524,6 +664,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
                         .collect(),
                 ));
             }
+            trim_found(&mut j.found);
         }
     }
     // `JOURNAL.write()` is NOT held across `guard(...)`.
@@ -542,19 +683,31 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     // Re-acquire `JOURNAL.write()` briefly to publish newly guarded dirty pages.
     let mut j = journal_write();
-    j.asked += 1;
-    let now = j.asked;
+    let now = bump_asked(j);
+    let mut had_pending = false;
     if HAS_PENDING_GUARD_PAGES.load(Ordering::Acquire) {
         let mut pending = PENDING_GUARD_PAGES.lock().unwrap_or_else(|e| e.into_inner());
         for page in pending.drain(..) {
             j.written.insert(page, now);
+            had_pending = true;
         }
         HAS_PENDING_GUARD_PAGES.store(false, Ordering::Release);
     }
+    let had_guarded = !guarded.is_empty();
     for page in guarded {
         j.written.insert(page, now);
     }
+    if had_guarded || had_pending {
+        sync_written_bounds(&j.written);
+    }
+    trim_found(&mut j.found);
     Some((
+        now,
+        j.written
+            .range(first..last)
+            .map(|(&p, &w)| (p, w))
+            .collect(),
+    ))
         now,
         j.written
             .range(first..last)
@@ -1811,6 +1964,9 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::finals::remapped(at, len);
+    crate::resource::placed_memory_remapped(at, len);
+    crate::texevents::remapped(at, len);
+    queue_remapped_pages(at, len);
     #[cfg(feature = "diagnostics")]
     let _counted = crate::vmcalls::remapped(len);
     unguarded(at, len);
@@ -2732,5 +2888,51 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert!(!guards().active_writes.overlaps(write_block, write_block + 1));
+    }
+
+    #[test]
+    fn journal_found_caps_retained_capacity_after_large_queries() {
+        let mut found = Vec::new();
+        found.resize(2048, 0usize);
+        let cap_small = found.capacity();
+        trim_found(&mut found);
+        assert_eq!(found.capacity(), cap_small, "normal buffers <= 4096 keep capacity");
+
+        found.resize(32_768, 0usize);
+        assert!(found.capacity() >= 32_768);
+        trim_found(&mut found);
+        assert!(found.is_empty());
+        assert!(
+            found.capacity() <= JOURNAL_FOUND_MAX_CAP,
+            "large buffer must shrink back down to <= {JOURNAL_FOUND_MAX_CAP}, got {}",
+            found.capacity()
+        );
+    }
+
+    #[test]
+    fn journal_written_prunes_remapped_and_stale_entries_safely() {
+        let mut written = BTreeMap::from([
+            (10usize, 50u64), // covered by shadow [10, 20) copied at 60 -> stale, prune
+            (12usize, 80u64), // covered by shadow [10, 20) copied at 60 -> newer than min_copied, keep
+            (15usize, 70u64), // remapped at epoch 75 -> prune despite shadow [10, 20)
+            (16usize, 90u64), // remapped at epoch 75, written after remap (90 > 75) & > 60 -> keep
+            (30usize, 40u64), // no covering shadow -> prune
+            (40usize, 15u64), // covered by never-copied shadow (min_copied = u64::MAX) -> prune
+            (50usize, 10u64), // covered by contended shadow (min_copied = 0) -> conservatively keep
+        ]);
+        let mut remaps = vec![(14, 18, 75)];
+        let shadows = vec![
+            (10, 20, 60),
+            (38, 45, u64::MAX),
+            (48, 55, 0),
+        ];
+        prune_written(&mut written, &mut remaps, &shadows);
+        assert!(!written.contains_key(&10));
+        assert_eq!(written.get(&12), Some(&80));
+        assert!(!written.contains_key(&15));
+        assert_eq!(written.get(&16), Some(&90));
+        assert!(!written.contains_key(&30));
+        assert!(!written.contains_key(&40));
+        assert_eq!(written.get(&50), Some(&10));
     }
 }

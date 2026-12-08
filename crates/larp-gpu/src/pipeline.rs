@@ -54,13 +54,97 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct PipelineKey(pub(crate) [u8; 16]);
+
+impl PipelineKey {
+    #[cfg(test)]
+    pub(crate) const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        let bytes = s.as_bytes();
+        if bytes.len() != 32 {
+            return None;
+        }
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            let hi = hex_nibble(bytes[2 * i])?;
+            let lo = hex_nibble(bytes[2 * i + 1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        Some(Self(out))
+    }
+
+    pub(crate) fn hex_bytes(&self) -> [u8; 32] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0u8; 32];
+        for (i, &b) in self.0.iter().enumerate() {
+            out[2 * i] = HEX[(b >> 4) as usize];
+            out[2 * i + 1] = HEX[(b & 0x0f) as usize];
+        }
+        out
+    }
+
+    pub(crate) fn quad_key(&self) -> Self {
+        let mut input = [0u8; 42];
+        input[..32].copy_from_slice(&self.hex_bytes());
+        input[32..].copy_from_slice(b" quad mask");
+        let hash = blake3::hash(&input);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&hash.as_bytes()[..16]);
+        Self(out)
+    }
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl std::fmt::Display for PipelineKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let buf = self.hex_bytes();
+        // SAFETY: `hex_bytes` writes only ASCII hex characters.
+        let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+        f.write_str(s)
+    }
+}
+
+impl std::fmt::Debug for PipelineKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn extract_entry_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
+    let start = container[..end]
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |i| i + 1);
+    std::str::from_utf8(&container[start..end]).ok()
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Arc<[u8]>,
+    container_len: usize,
+    #[cfg(feature = "diagnostics")]
+    entry_name: Option<Box<str>>,
+    container: Mutex<Option<Vec<u8>>>,
+    persisted: std::sync::atomic::AtomicBool,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -112,7 +196,11 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: Arc::from(bytes),
+                container_len: bytes.len(),
+                #[cfg(feature = "diagnostics")]
+                entry_name: extract_entry_name(bytes).map(Box::from),
+                container: Mutex::new(Some(bytes.to_vec())),
+                persisted: std::sync::atomic::AtomicBool::new(false),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 builder: OnceLock::new(),
@@ -153,20 +241,96 @@ impl Translated {
 }
 
 impl Shader {
+    #[cfg(test)]
+    pub(super) fn for_test(stage: &'static str, hash: &str) -> Self {
+        Self {
+            stage,
+            hash: hash.to_owned(),
+            container_len: 0,
+            #[cfg(feature = "diagnostics")]
+            entry_name: None,
+            container: Mutex::new(None),
+            persisted: std::sync::atomic::AtomicBool::new(false),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn container_len(&self) -> usize {
+        self.container_len
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn entry_name(&self) -> Option<&str> {
+        self.entry_name.as_deref()
+    }
+
+    pub(super) fn container_guard(&self) -> std::sync::MutexGuard<'_, Option<Vec<u8>>> {
+        self.container.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn with_container<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        {
+            let guard = self.container_guard();
+            if let Some(bytes) = guard.as_deref() {
+                return Some(f(bytes));
+            }
+        }
+        let reloaded = created::load_shader_bytes(&self.hash)?;
+        Some(f(&reloaded))
+    }
+
+    fn load_container_vec(&self) -> Option<Vec<u8>> {
+        {
+            let guard = self.container_guard();
+            if let Some(bytes) = guard.as_ref() {
+                return Some(bytes.clone());
+            }
+        }
+        created::load_shader_bytes(&self.hash)
+    }
+
+    /// Marks this shader as persisted on disk in `created-shaders.bin` and
+    /// releases retained container bytes if primary translation has finished.
+    pub(crate) fn mark_persisted(&self) {
+        self.persisted.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.try_release_container();
+    }
+
+    fn try_release_container(&self) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if !self.persisted.load(std::sync::atomic::Ordering::Acquire) || self.translated.get().is_none() {
+            return;
+        }
+        let taken = self.container_guard().take();
+        if let Some(bytes) = taken {
+            KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[1].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        timed(
+        let out = timed(
             &self.translated,
             || {
+                let Some(container) = self.load_container_vec() else {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        "shader: container bytes unavailable for translation"
+                    );
+                    return None;
+                };
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&container, false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(&container, &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -183,7 +347,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -247,7 +411,7 @@ impl Shader {
                 }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    let kills = larp_shader::emit::live_quad_kills(&container);
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -258,7 +422,7 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in larp_shader::emit::lane_reads(&container).into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
@@ -267,7 +431,9 @@ impl Shader {
                 }
                 done.ok()
             },
-        )
+        );
+        self.try_release_container();
+        out
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -291,12 +457,19 @@ impl Shader {
                     }
                     return None;
                 }
+                let Some(container) = self.load_container_vec() else {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: container bytes unavailable"
+                    );
+                    return None;
+                };
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&container, true);
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        let first = depth_first(&container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -393,7 +566,11 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Arc::from([]),
+        container_len: 0,
+        #[cfg(feature = "diagnostics")]
+        entry_name: None,
+        container: Mutex::new(None),
+        persisted: std::sync::atomic::AtomicBool::new(true),
         translated,
         quad: OnceLock::new(),
         builder: OnceLock::new(),
@@ -475,12 +652,16 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         return false;
     }
     *shader.builder.get_or_init(|| {
-        let Ok(c) = Container::parse(&shader.container) else {
-            return false;
-        };
-        c.part(FourCC::DXIL)
-            .and_then(|part| larp_shader::native_programs(part.data).ok())
-            .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+        shader
+            .with_container(|bytes| {
+                let Ok(c) = Container::parse(bytes) else {
+                    return false;
+                };
+                c.part(FourCC::DXIL)
+                    .and_then(|part| larp_shader::native_programs(part.data).ok())
+                    .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+            })
+            .unwrap_or(false)
     })
 }
 
@@ -607,7 +788,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
+        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container_len(), hash = %shader.hash, "pipeline: first bind");
     }
 }
 
@@ -1530,5 +1711,94 @@ mod stream_tests {
             new_hash.as_secs_f64() * 1e3,
             old_hash.as_secs_f64() / new_hash.as_secs_f64()
         );
+    }
+}
+
+#[cfg(test)]
+mod key_and_container_tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_key_parse_format_and_quad_key_parity() {
+        let raw = "4c62d289523e020bb8d6062ef4017d4b";
+        let upper = raw.to_ascii_uppercase();
+        let parsed = PipelineKey::parse(raw).expect("valid lowercase key");
+        assert_eq!(PipelineKey::parse(&upper), Some(parsed));
+        assert_eq!(parsed.to_string(), raw);
+        assert_eq!(format!("{parsed:?}"), raw);
+        assert_eq!(PipelineKey::parse(&raw[..31]), None);
+        assert_eq!(PipelineKey::parse(&format!("{raw}a")), None);
+        assert_eq!(PipelineKey::parse("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
+
+        let expected_quad = &blake3::hash(format!("{raw} quad mask").as_bytes()).to_hex()[..32];
+        assert_eq!(parsed.quad_key().to_string(), expected_quad);
+    }
+
+    #[test]
+    fn shader_container_releases_only_after_persisted_and_translated_and_reloads_from_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-shader-release-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payload_a = b"unique test payload A PS_Demo_01_Wrapped \xde\xad\xbe\xef".to_vec();
+        let payload_b = b"unique test payload B PS_Demo_02_Wrapped \xca\xfe\xba\xbe".to_vec();
+        let before = kept();
+
+        // Order 1: persist first, then finish translation.
+        let sa = shader("pixel", &payload_a);
+        assert_eq!(sa.container_len(), payload_a.len());
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(sa.entry_name(), Some("PS_Demo_01_Wrapped"));
+
+        let mut disk = None;
+        let noted = Mutex::new(None);
+        let mut rec = created::Record::new(false);
+        rec.shader(&sa);
+        let k = make::key_of(std::iter::once((sa.stage, sa.hash.as_str())), None);
+        {
+            let mut n = noted.lock().unwrap();
+            let inner = n.get_or_insert_with(created::Noted::default);
+            inner.note(k, &rec, std::slice::from_ref(&sa));
+        }
+        assert!(matches!(created::save_in_dir(&dir, &mut disk, &noted), Some(Ok((1, 1)))));
+        assert!(sa.container_guard().is_some(), "container must remain before translation finishes");
+
+        let _ = sa.translated.set(None);
+        sa.try_release_container();
+        assert!(sa.container_guard().is_none(), "container must release once persisted + translated");
+        assert_eq!(sa.container_len(), payload_a.len());
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(sa.entry_name(), Some("PS_Demo_01_Wrapped"));
+
+        // Order 2: finish translation first (container stays!), then persist -> releases!
+        let sb = shader("pixel", &payload_b);
+        let _ = sb.translated.set(None);
+        sb.try_release_container();
+        assert!(sb.container_guard().is_some(), "container must remain before persisted on disk");
+
+        let mut rec_b = created::Record::new(false);
+        rec_b.shader(&sb);
+        let kb = make::key_of(std::iter::once((sb.stage, sb.hash.as_str())), None);
+        {
+            let mut n = noted.lock().unwrap();
+            let inner = n.get_or_insert_with(created::Noted::default);
+            inner.note(kb, &rec_b, std::slice::from_ref(&sb));
+        }
+        assert!(matches!(created::save_in_dir(&dir, &mut disk, &noted), Some(Ok((1, 2)))));
+        assert!(sb.container_guard().is_none(), "mark_persisted must release already-translated container");
+
+        let after = kept();
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], before[1]);
+
+        // Reload on demand from created-shaders.bin by short hash.
+        let target_a = u64::from_str_radix(&sa.hash, 16).unwrap();
+        let target_b = u64::from_str_radix(&sb.hash, 16).unwrap();
+        assert_eq!(created::load_shader_bytes_in(&dir, target_a).as_deref(), Some(payload_a.as_slice()));
+        assert_eq!(created::load_shader_bytes_in(&dir, target_b).as_deref(), Some(payload_b.as_slice()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

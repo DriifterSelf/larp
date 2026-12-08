@@ -1656,6 +1656,40 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// For each live `Shadow` whose `watched != NOT_WATCHED`, returns
+/// `(first_page, last_page, min_nonzero_copied)`. Returns `u64::MAX` when no
+/// page was copied yet (`copied` all 0), or `0` conservatively if contended.
+pub(crate) fn watched_snapshot() -> Vec<(usize, usize, u64)> {
+    let mut out = Vec::new();
+    let collect_one = |s: &Shadow, out: &mut Vec<(usize, usize, u64)>| {
+        if s.watched.load(Ordering::Relaxed) == NOT_WATCHED || s.len == 0 {
+            return;
+        }
+        let first = (s.start as usize) / PAGE;
+        let last = (s.start as usize).saturating_add(s.len as usize).div_ceil(PAGE);
+        let min_nonzero = match s.copied.try_lock() {
+            Ok(copied) => copied.iter().copied().filter(|&w| w != 0).min().unwrap_or(u64::MAX),
+            Err(_) => 0,
+        };
+        out.push((first, last, min_nonzero));
+    };
+    {
+        let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        for s in map.values() {
+            collect_one(s, &mut out);
+        }
+    }
+    {
+        let map = buffers();
+        for e in map.values() {
+            if let Some(s) = &e.shadow {
+                collect_one(s, &mut out);
+            }
+        }
+    }
+    out
+}
+
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
 /// address), its bytes, the holders of the `Arc` and the references on its
 /// host buffer, each copy once: how many there are and their bytes; those

@@ -1266,6 +1266,9 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    crate::resource::sweep_placed();
+    crate::texevents::prune_stale(crate::frame::current());
+    crate::watch::prune_journal();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
