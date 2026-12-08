@@ -303,6 +303,41 @@ extern "C" UINT32 larp_d3d12ma_test_ask(D3D12MA::VirtualBlock* heap, UINT64 byte
     return refused;
 }
 
+// A virtual block filled end to end with `count` pieces of `sizes` bytes, in that order, of which
+// those with their bit set in `holes` are given back: a heap with free ranges of chosen sizes at
+// chosen offsets and no free end.
+extern "C" D3D12MA::VirtualBlock* larp_d3d12ma_test_heap_of(const UINT64* sizes, UINT32 count, UINT32 holes) {
+    D3D12MA::VIRTUAL_BLOCK_DESC desc = {};
+    for (UINT32 i = 0; i < count; ++i) desc.Size += sizes[i];
+    D3D12MA::VirtualBlock* heap = nullptr;
+    if (FAILED(D3D12MA::CreateVirtualBlock(&desc, &heap))) return nullptr;
+    std::vector<D3D12MA::VirtualAllocation> taken(count);
+    for (UINT32 i = 0; i < count; ++i) {
+        D3D12MA::VIRTUAL_ALLOCATION_DESC one = {};
+        one.Size = sizes[i];
+        one.Alignment = 1;
+        heap->Allocate(&one, &taken[i], nullptr);
+    }
+    for (UINT32 i = 0; i < count; ++i) {
+        if (holes >> i & 1) heap->FreeAllocation(taken[i]);
+    }
+    return heap;
+}
+
+// Asks the test's heap once for `bytes` on `align` with the allocator's strategy `flags` and gives
+// the piece back: the offset it was placed at, or `UINT64_MAX` if the heap refused.
+extern "C" UINT64 larp_d3d12ma_test_place(D3D12MA::VirtualBlock* heap, UINT64 bytes, UINT64 align, UINT32 flags) {
+    D3D12MA::VIRTUAL_ALLOCATION_DESC one = {};
+    one.Size = bytes;
+    one.Alignment = align;
+    one.Flags = (D3D12MA::VIRTUAL_ALLOCATION_FLAGS)flags;
+    D3D12MA::VirtualAllocation taken = {};
+    UINT64 offset = UINT64_MAX;
+    if (FAILED(heap->Allocate(&one, &taken, &offset))) return UINT64_MAX;
+    heap->FreeAllocation(taken);
+    return offset;
+}
+
 extern "C" void larp_d3d12ma_test_heap_free(D3D12MA::VirtualBlock* heap) {
     heap->Clear();
     heap->Release();

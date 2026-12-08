@@ -330,8 +330,14 @@ mod search_tests {
     unsafe extern "C" {
         fn larp_d3d12ma_test_heap(pieces: u32, piece: u64) -> *mut c_void;
         fn larp_d3d12ma_test_ask(heap: *mut c_void, bytes: u64, align: u64, rounds: u32) -> u32;
+        fn larp_d3d12ma_test_heap_of(sizes: *const u64, count: u32, holes: u32) -> *mut c_void;
+        fn larp_d3d12ma_test_place(heap: *mut c_void, bytes: u64, align: u64, flags: u32) -> u64;
         fn larp_d3d12ma_test_heap_free(heap: *mut c_void);
     }
+
+    /// `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY` and `_MIN_TIME`.
+    const MIN_MEMORY: u32 = 0x0001_0000;
+    const MIN_TIME: u32 = 0x0002_0000;
 
     const PIECE: u64 = 64 << 10;
 
@@ -379,6 +385,27 @@ mod search_tests {
         assert_eq!(heap.refused(PIECE + 1, 64), 64);
         assert_eq!(heap.refused(2 * PIECE, 64), 64);
         assert_eq!(heap.refused(PIECE, 64), 0, "a refusal leaves the heap as it was");
+    }
+
+    /// The search still goes on to the lists of larger pieces when the
+    /// first one it finds does not fit: a 96 KiB hole at 64 KiB cannot
+    /// hold 64 KiB on 256 KiB, the 128 KiB hole at 256 KiB can, and it is
+    /// in a later list.
+    #[test]
+    fn a_piece_in_a_later_list_is_found_when_the_first_fails_alignment() {
+        const K: u64 = 1 << 10;
+        let sizes = [64 * K, 96 * K, 96 * K, 128 * K, 128 * K];
+        // SAFETY: plain functions of the shim's; no device is used.
+        let heap = Fragmented(unsafe { larp_d3d12ma_test_heap_of(sizes.as_ptr(), 5, 0b01010) });
+        assert!(!heap.0.is_null());
+        // SAFETY: the heap is live until drop.
+        let place = |bytes, align, flags| unsafe { larp_d3d12ma_test_place(heap.0, bytes, align, flags) };
+        assert_eq!(place(96 * K, 1, MIN_MEMORY), 64 * K, "the first hole is where the test means it to be");
+        assert_eq!(place(128 * K, 1, MIN_MEMORY), 256 * K, "and the second");
+        for (flags, name) in [(0, "default"), (MIN_TIME, "MIN_TIME"), (MIN_MEMORY, "MIN_MEMORY")] {
+            assert_eq!(place(64 * K, 256 * K, flags), 256 * K, "{name}");
+        }
+        assert_eq!(place(64 * K, 512 * K, 0), u64::MAX, "no hole starts on 512 KiB");
     }
 
     /// The search gives the same answers as the released file's, so
