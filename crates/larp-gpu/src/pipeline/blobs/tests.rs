@@ -519,3 +519,78 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn skip_if_on_disk_sets_passed_over_only_when_warming_and_present() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+
+    // Absent entry: never skipped, even while warming.
+    let (skipped, passed) = unless_on_disk(true, || skip_if_on_disk_in(Some(&store), PSO));
+    assert!(!skipped);
+    assert!(!passed);
+
+    // Populate entry on disk.
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false);
+
+    // Not warming (a draw requested it): must not skip.
+    let (skipped, passed) = unless_on_disk(false, || skip_if_on_disk_in(Some(&store), PSO));
+    assert!(!skipped);
+    assert!(!passed);
+
+    // Warming with entry present: skips early before root signature / PSO build,
+    // records LAST_NAME for the warm manifest, and leaves PASSED_OVER to `make`.
+    let _ = take_last_name();
+    let before = PASSED_OVER.load(Relaxed);
+    let (skipped, passed) = unless_on_disk(true, || skip_if_on_disk_in(Some(&store), PSO));
+    assert!(skipped);
+    assert!(passed);
+    assert_eq!(take_last_name().as_deref(), Some(PSO));
+    assert_eq!(PASSED_OVER.load(Relaxed), before);
+}
+
+#[test]
+fn skip_if_all_on_disk_requires_every_variant_on_disk() {
+    const GS_PSO: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const FALLBACK_PSO: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Mixed state 1: GS blob cached, non-GS fallback missing -> must NOT early-skip.
+    let scratch_gs_only = Scratch::new();
+    let store_gs_only = disk(&scratch_gs_only.0, A);
+    write(store_gs_only.entries.as_deref().unwrap(), GS_PSO, BLOB_A, false);
+    let _ = take_last_name();
+    let (skipped, passed) =
+        unless_on_disk(true, || skip_if_all_on_disk_in(Some(&store_gs_only), &[GS_PSO, FALLBACK_PSO]));
+    assert!(!skipped);
+    assert!(!passed);
+    assert_eq!(take_last_name(), None);
+
+    // Mixed state 2 (inverse): non-GS fallback cached, GS blob missing -> must NOT early-skip.
+    let scratch_fb_only = Scratch::new();
+    let store_fb_only = disk(&scratch_fb_only.0, A);
+    write(store_fb_only.entries.as_deref().unwrap(), FALLBACK_PSO, BLOB_A, false);
+    let _ = take_last_name();
+    let (skipped, passed) =
+        unless_on_disk(true, || skip_if_all_on_disk_in(Some(&store_fb_only), &[GS_PSO, FALLBACK_PSO]));
+    assert!(!skipped);
+    assert!(!passed);
+    assert_eq!(take_last_name(), None);
+
+    // Both variants present on disk: skips only while warming, records primary GS name,
+    // and leaves PASSED_OVER accounting to `make`.
+    write(store_gs_only.entries.as_deref().unwrap(), FALLBACK_PSO, BLOB_A, false);
+    let _ = take_last_name();
+    let (skipped, passed) =
+        unless_on_disk(false, || skip_if_all_on_disk_in(Some(&store_gs_only), &[GS_PSO, FALLBACK_PSO]));
+    assert!(!skipped);
+    assert!(!passed);
+    assert_eq!(take_last_name(), None);
+
+    let before = PASSED_OVER.load(Relaxed);
+    let (skipped, passed) =
+        unless_on_disk(true, || skip_if_all_on_disk_in(Some(&store_gs_only), &[GS_PSO, FALLBACK_PSO]));
+    assert!(skipped);
+    assert!(passed);
+    assert_eq!(take_last_name().as_deref(), Some(GS_PSO));
+    assert_eq!(PASSED_OVER.load(Relaxed), before);
+}
