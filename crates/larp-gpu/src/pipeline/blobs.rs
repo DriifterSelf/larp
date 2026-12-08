@@ -545,12 +545,26 @@ fn note_in_play(from_blob: bool, driver: Duration) {
 /// creating a D3D12 root signature and building D3D12 PSO descriptors.
 /// (`super::make` increments [`PASSED_OVER`] once the pipeline is released.)
 pub(crate) fn skip_if_on_disk(name: &str) -> bool {
-    skip_if_on_disk_in(store(), name)
+    skip_if_all_on_disk_in(store(), &[name])
+}
+
+/// Like [`skip_if_on_disk`], but only skips when every blob in `names` is
+/// already on disk or queued for the writer (for rectangle pipelines that may
+/// fall back from their geometry-shader variant to the non-GS variant).
+/// Records `names[0]` (the primary variant) in [`take_last_name`] only when
+/// every required variant is present.
+pub(crate) fn skip_if_all_on_disk(names: &[&str]) -> bool {
+    skip_if_all_on_disk_in(store(), names)
 }
 
 fn skip_if_on_disk_in(store: Option<&Store>, name: &str) -> bool {
-    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
-        LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    skip_if_all_on_disk_in(store, &[name])
+}
+
+fn skip_if_all_on_disk_in(store: Option<&Store>, names: &[&str]) -> bool {
+    let Some((&primary, _)) = names.split_first() else { return false };
+    if WARMING.get().0 && store.is_some_and(|store| names.iter().all(|name| store.on_disk(name))) {
+        LAST_NAME.with(|last| *last.borrow_mut() = Some(primary.to_owned()));
         WARMING.set((true, true));
         return true;
     }

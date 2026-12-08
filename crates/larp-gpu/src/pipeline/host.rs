@@ -994,9 +994,17 @@ impl HostPipeline {
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let primary_name = name(rect_gs.as_ref());
-        // Its blob is on disk: skip before looking up or creating a D3D12 root
-        // signature and graphics PSO description (`super::blobs::unless_on_disk`).
-        if super::blobs::skip_if_on_disk(&primary_name) {
+        let fallback_name = rect_gs.as_ref().map(|_| name(None));
+        // Skip before looking up or creating a D3D12 root signature and
+        // graphics PSO description only when every variant this pipeline can
+        // need is on disk (for rectangle pipelines, both the GS variant and
+        // its non-GS fallback; mixed states fall through to
+        // `with_rect_fallback` and per-variant checks in `blobs::pipeline`).
+        let early_skip = match fallback_name.as_deref() {
+            Some(fallback) => super::blobs::skip_if_all_on_disk(&[&primary_name, fallback]),
+            None => super::blobs::skip_if_on_disk(&primary_name),
+        };
+        if early_skip {
             return None;
         }
         let root = make_root()?;
@@ -1058,7 +1066,7 @@ impl HostPipeline {
                 if with_gs == rect_gs.is_some() {
                     make(&desc, &primary_name)
                 } else {
-                    make(&desc, &name(None))
+                    make(&desc, fallback_name.as_deref().unwrap_or(&primary_name))
                 }
             },
             super::blobs::passed_over,
