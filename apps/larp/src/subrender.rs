@@ -715,10 +715,22 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most` capped to the host's physical
+/// fast cores (so 6P+E CPUs run 6 recording workers 1:1 on P-cores without
+/// Hyper-Threading / L1-L2 thrashing).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let fast_cores = larp_hle::modules::placement::physical_fast_cores().unwrap_or(most);
+        let target = most.min(fast_cores);
+        if target < most {
+            tracing::info!(
+                fast_cores,
+                target,
+                most,
+                "recording threads: auto-capped to physical fast cores (LARP_SUBRENDER_WORKERS overrides)"
+            );
+        }
+        return (target > BUILT).then_some(target);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,

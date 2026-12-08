@@ -407,6 +407,16 @@ fn bg_bound_to() -> Option<usize> {
     selected().background
 }
 
+/// Number of physical cores of the host's fastest efficiency class (e.g. `6` on
+/// a 6P+4E i5-13400, `8` on an 8P+8E i7/i9 or 8-core Ryzen), or `None` if core
+/// topology could not be queried.
+pub fn physical_fast_cores() -> Option<usize> {
+    let found = classed_cores().ok()?;
+    let fastest = found.iter().map(|core| core.0).max()?;
+    let count = found.iter().filter(|core| core.0 == fastest && core.1 != 0).count();
+    (count > 0).then_some(count)
+}
+
 fn chosen(explicit_fast: bool) -> Masks {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
