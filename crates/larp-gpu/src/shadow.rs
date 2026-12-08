@@ -3513,12 +3513,14 @@ impl Found {
     }
 }
 
-/// Answers a thread keeps at a time.
-const KEPT: usize = 16;
+/// Answers a thread keeps at a time (64 entries with MRU fast-path so
+/// high-draw scenes with 6,000+ live buffers stay off the global `BUFFERS` RwLock).
+const KEPT: usize = 64;
 
 thread_local! {
-    /// The thread's kept answers and the place of the next one.
-    static KEPT_ANSWERS: std::cell::RefCell<(Vec<Kept>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    /// The thread's kept answers, next eviction slot, and MRU hit index.
+    static KEPT_ANSWERS: std::cell::RefCell<(Vec<Kept>, usize, usize)> =
+        const { std::cell::RefCell::new((Vec::new(), 0, 0)) };
 }
 
 /// Asks for the fed heap answered by a kept answer, and by the table
@@ -3550,25 +3552,43 @@ pub(crate) fn kept_report(frames: f64) {
 /// end)`, if one does.
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
-    })
+    // Clone the cheap thread-local `Rc` and drop the `RefMut` borrow before
+    // invoking `f` so re-entrant lookups inside `f` can never panic.
+    let copy = KEPT_ANSWERS.with_borrow_mut(|(kept, _, last_hit)| {
+        if let Some(k) = kept.get(*last_hit)
+            && k.opened == opened
+            && k.from <= address
+            && address < k.until
+            && end <= k.end
+        {
+            return Some(std::rc::Rc::clone(&k.copy));
+        }
+        for (idx, k) in kept.iter().enumerate() {
+            if k.opened == opened && k.from <= address && address < k.until && end <= k.end {
+                *last_hit = idx;
+                return Some(std::rc::Rc::clone(&k.copy));
+            }
+        }
+        None
+    });
+    copy.map(|c| f(&c))
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
 /// change has ended, with their copies; with none ended and no place free,
 /// in the place of the oldest.
 fn keep(answer: Kept) {
-    KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
+    KEPT_ANSWERS.with_borrow_mut(|(kept, next, last_hit)| {
         kept.retain(|k| k.opened == answer.opened);
         if kept.len() < KEPT {
+            *last_hit = kept.len();
             kept.push(answer);
         } else {
             *next %= KEPT;
-            kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
+            let slot = *next;
+            kept[slot] = answer;
+            *last_hit = slot;
+            *next = (slot + 1) % KEPT;
         }
     });
 }
@@ -4100,9 +4120,10 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     // Not answered: the answers the table's change has ended go, with
     // their copies, whatever this ask finds.
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _, last_hit)| {
         if kept.iter().any(|k| k.opened != opened) {
             kept.retain(|k| k.opened == opened);
+            *last_hit = 0;
         }
     });
     lookup(address, len, end).map(Found::Shared)

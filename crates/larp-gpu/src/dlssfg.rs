@@ -2631,7 +2631,17 @@ fn shown_meter_tells_uneven_pacing_from_even() {
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
+    crate::host::elevate_critical_host_thread(true);
     let Some(host) = crate::host::host() else { return };
+    // Dedicated Win32 auto-reset event for D3D12 fence completion so the anchor
+    // wait wakes on the exact microsecond the GPU finishes generating the first
+    // interpolated frame instead of polling `Condvar::wait_timeout(500 us)`
+    // (which rounds up to 1-2.5 ms in Win32).
+    // SAFETY: plain unnamed auto-reset event owned by this daemon thread.
+    let fence_event = unsafe {
+        windows::Win32::System::Threading::CreateEventW(None, false, false, None).ok()
+    };
+    const FG_SPIN_TAIL: Duration = Duration::from_micros(1_000);
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some(p) = presenting.as_mut() {
@@ -2639,11 +2649,12 @@ fn pacer() {
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; waited for and shifted by at most `anchor_wait_cap`
-        // (`interval / (each + 1) - margin`), so the title's own picture
-        // (`Kept`, queued at `interval * each / (each + 1)`) always stays
-        // strictly ahead of its next present across 2x, 3x, and 4x.
+        // each follows the one before by a whole step. Waited for via D3D12
+        // `SetEventOnCompletion` (bounded to 1-2 ms slices with `PRESENTING`
+        // unlocked so `present()`/`switch()` never block), and shifted by at
+        // most `anchor_wait_cap` (`interval / (each + 1) - margin`), so the
+        // title's own picture (`Kept`, queued at `interval * each / (each + 1)`)
+        // always stays strictly ahead of its next present across 2x, 3x, and 4x.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2659,6 +2670,19 @@ fn pacer() {
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
+            } else if let Some(ev) = fence_event {
+                let fence = p.fence.clone();
+                let rem = most.saturating_sub(took);
+                let wait_ms = (rem.as_millis() as u32).clamp(1, 2);
+                drop(presenting);
+                // SAFETY: `fence` is a live COM clone and `ev` is this thread's event.
+                unsafe {
+                    if fence.SetEventOnCompletion(value, ev).is_ok() {
+                        let _ = windows::Win32::System::Threading::WaitForSingleObject(ev, wait_ms);
+                    }
+                }
+                presenting = held(&PRESENTING);
+                continue;
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -2673,7 +2697,30 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let rem = at - now;
+                    if rem > FG_SPIN_TAIL {
+                        WAITING
+                            .wait_timeout(presenting, rem - FG_SPIN_TAIL)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    } else {
+                        // Unlock while spinning the final <= 1 ms so `present()`
+                        // is never blocked, then present right on the deadline.
+                        drop(presenting);
+                        while Instant::now() < at {
+                            std::hint::spin_loop();
+                        }
+                        let mut p_guard = held(&PRESENTING);
+                        if let Some(p) = p_guard.as_mut()
+                            && let Some((shown, skipped)) = take_due(&mut p.waiting, Instant::now())
+                        {
+                            if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                            let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                            p.meter.skipped += skipped;
+                            p.show(host, shown);
+                        }
+                        p_guard
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)

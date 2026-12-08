@@ -270,6 +270,7 @@ fn poll_with_yield(
 /// 60).
 fn watch_values() {
     crate::host::frame_thread();
+    crate::host::elevate_critical_host_thread(false);
     let mut yield_next = false;
     loop {
         {

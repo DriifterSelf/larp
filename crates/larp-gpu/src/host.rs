@@ -2518,6 +2518,26 @@ pub(crate) fn pin_critical_title_thread() {
     });
 }
 
+/// Elevates a critical LARP GPU/presentation spine thread so title `Pri 10/15`
+/// `Sleep(0)` spin loops cannot starve fence landings, queue unblocking, or FG pacing.
+pub(crate) fn elevate_critical_host_thread(time_critical: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        let prio = if time_critical {
+            THREAD_PRIORITY_TIME_CRITICAL
+        } else {
+            THREAD_PRIORITY_HIGHEST
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
+    }
+    #[cfg(not(windows))]
+    let _ = time_critical;
+}
+
 /// Called first by non-blocking background threads (COM reaper, pipeline blob
 /// disk writer, progress/watchdog helpers) so hybrid CPUs can isolate them
 /// to efficiency cores.
@@ -7280,6 +7300,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// process ends it.
 fn lander() {
     frame_thread();
+    elevate_critical_host_thread(false);
     loop {
         let landed = {
             let mut line = line();
@@ -7302,6 +7323,7 @@ fn lander() {
 /// hold). It never ends; the process ends it.
 fn late_helper() {
     frame_thread();
+    elevate_critical_host_thread(false);
     loop {
         {
             let mut line = line();
@@ -7390,6 +7412,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    elevate_critical_host_thread(true);
     let Some(host) = host() else {
         return;
     };
@@ -7403,6 +7426,8 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut fences: Vec<Option<(usize, u64)>> = Vec::with_capacity(32);
+    let mut items: Vec<Late> = Vec::with_capacity(32);
     loop {
         let next = {
             let mut line = line();
@@ -7412,14 +7437,11 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                fences.clear();
+                fences.extend(line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                }));
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let n = landable(&fences, completed);
@@ -7428,19 +7450,18 @@ fn relay_worker() {
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                items.clear();
+                items.extend(line.line.drain(..n));
+                line.in_hand.clear();
+                line.in_hand.extend(items.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
+                break Ok(());
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => host.relay_land(&mut items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -10241,7 +10262,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -10304,7 +10325,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -20050,11 +20071,10 @@ mod fault_address_tests {
 #[cfg(test)]
 mod present_pacer_tests {
     use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
 
-    use super::{
-        parse_max_frame_latency, parse_swapchain_buffers, pop_excess_present_flight,
-        resolve_swapchain_buffers,
-    };
+    use super::*;
+    use super::pix_test_support::mock_host_list;
 
     #[test]
     fn swapchain_buffers_scale_to_three_when_reflex_sleep_is_disabled() {

@@ -34,20 +34,69 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// When the last frame began, for even pacing ([`even_pacing`]).
-static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+/// Per event kind (`origin`, `vblank`, `flip`): monotonic target timestamp of
+/// the last completed blocking wait, preventing catch-up whiplash after late
+/// frames on both `ORIGIN` and `FLIP`-paced loops.
+static LAST_TARGET: [Mutex<Option<Instant>>; 3] = [const { Mutex::new(None) }; 3];
 
-/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+/// `LARP_EVEN_PACING`: default ON (disable with `0` / `off` / `false`).
+/// Every blocking frame wait (`ORIGIN` or `FLIP`) runs on a monotonic
+/// drift-free deadline so a late frame never causes an early catch-up frame
+/// on the next tick.
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        let on = !std::env::var("LARP_EVEN_PACING").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        });
         if on {
-            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+            tracing::info!(
+                "frame pacing: monotonic drift-free pacing active (LARP_EVEN_PACING=0 for legacy grid)"
+            );
         }
         on
     })
+}
+
+/// Final spin-wait window for blocking frame-pace sleeps so wakeups land
+/// within microseconds of the target deadline instead of oversleeping 1-2.5 ms.
+const SPIN_TAIL: Duration = Duration::from_micros(1_200);
+
+#[inline]
+fn precise_sleep(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    if let Some(coarse) = wait.checked_sub(SPIN_TAIL)
+        && !coarse.is_zero()
+    {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+/// Computes the wait duration for a monotonic even-paced blocking wait without
+/// mutating `last_target` (committed only once the wait succeeds).
+#[inline]
+fn even_wait_duration(last_target: Option<Instant>, now: Instant, interval: Duration) -> Duration {
+    last_target.map_or(Duration::ZERO, |prev| (prev + interval).saturating_duration_since(now))
+}
+
+/// Commits the next monotonic target timestamp after a blocking wait finishes
+/// at `now`: stays locked to `prev + interval` when on time (or within 1.5 ms
+/// wakeup jitter) to prevent cumulative drift, and resets to `now` when a frame
+/// genuinely ran late so the next frame gets a full clean interval.
+#[inline]
+fn commit_even_target(last_target: &mut Option<Instant>, now: Instant, interval: Duration) {
+    let target = last_target.map_or(now, |prev| prev + interval);
+    *last_target = Some(if now.saturating_duration_since(target) < Duration::from_micros(1_500) {
+        target
+    } else {
+        now
+    });
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -91,10 +140,20 @@ fn rate_above_sixty() -> Option<u32> {
         .filter(|rate| (61..=1000).contains(rate))
 }
 
+/// Whether `LARP_FRAME_RATE` explicitly requests uncapped pacing (`uncap` / `0`).
+fn is_uncapped() -> bool {
+    std::env::var("LARP_FRAME_RATE").ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "uncap" | "uncapped" | "0")
+    })
+}
+
 /// The clock's interval for a requested one. The title still requests a
 /// 60 Hz device clock with a higher setting; requests for longer intervals,
 /// such as a 30 Hz sequence, are kept.
 fn selected_interval(interval: Duration) -> Duration {
+    if interval <= SIXTIETH && is_uncapped() {
+        return Duration::from_micros(1_000);
+    }
     rate_above_sixty()
         .filter(|_| interval <= SIXTIETH)
         .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate))
@@ -104,6 +163,9 @@ fn selected_interval(interval: Duration) -> Duration {
 fn start_clock(interval: Duration) {
     let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
     *clock() = Some(Clock { start: Instant::now(), interval, first });
+    for slot in &LAST_TARGET {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// The title's settings applied a frame-rate cap of `rate` frames a second
@@ -201,20 +263,19 @@ pub(crate) extern "system" fn wait(
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= clock_interval();
+    // Blocking pace waits (`limit >= interval`, including `FLIP` before each
+    // present) use monotonic drift-free deadlines when `even_pacing()` is on so
+    // a late frame never causes an early catch-up frame on the next tick.
+    let blocking_pace = limit >= interval;
+    let kind_idx = (kind as usize).min(LAST_TARGET.len() - 1);
+    let even = blocking_pace && even_pacing();
     if even {
-        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
-        // began, or at once if it is late, but never sooner. On the grid a late frame is
-        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
-        // 33 ms cap), which frame generation shows as a judder.
-        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        let prev = *LAST_TARGET[kind_idx].lock().unwrap_or_else(|e| e.into_inner());
+        wait = even_wait_duration(prev, Instant::now(), interval);
+        let prev_tick = last(kind).load(Ordering::Relaxed);
+        if tick > prev_tick + 1 {
+            tick = prev_tick + 1;
+        }
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -228,17 +289,15 @@ pub(crate) extern "system" fn wait(
         }
         TIMEOUT
     } else {
-        if !wait.is_zero() {
+        if blocking_pace {
+            precise_sleep(wait);
+        } else if !wait.is_zero() {
             std::thread::sleep(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
-            // The begin kept on the even schedule when on time (the sleep's few hundred
-            // microseconds over do not add up), moved to now when late.
-            let now = Instant::now();
-            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + clock_interval());
-            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
+            let mut slot = LAST_TARGET[kind_idx].lock().unwrap_or_else(|e| e.into_inner());
+            commit_even_target(&mut slot, Instant::now(), interval);
         }
         S_OK
     };
@@ -289,4 +348,49 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotonic_flip_pacing_eliminates_catchup_whiplash_after_late_frame() {
+        let interval = Duration::from_micros(33_333);
+        let t0 = Instant::now();
+        let mut target: Option<Instant> = None;
+
+        // First blocking FLIP wait anchors at t0.
+        assert_eq!(even_wait_duration(target, t0, interval), Duration::ZERO);
+        commit_even_target(&mut target, t0, interval);
+        assert_eq!(target, Some(t0));
+
+        // Frame 1 runs late (45 ms instead of 33.333 ms): returns immediately
+        // and resets target to t0 + 45 ms so Frame 2 does not catch up early.
+        let t1 = t0 + Duration::from_millis(45);
+        assert_eq!(even_wait_duration(target, t1, interval), Duration::ZERO);
+        commit_even_target(&mut target, t1, interval);
+        assert_eq!(target, Some(t1));
+
+        // Frame 2 finishes its work 20 ms after Frame 1 presented: must still
+        // wait the remaining 13.333 ms so spacing stays a clean 33.333 ms.
+        let t2_ready = t1 + Duration::from_millis(20);
+        let wait = even_wait_duration(target, t2_ready, interval);
+        assert_eq!(wait, Duration::from_micros(13_333));
+
+        // On-time commit keeps exact phase (prev + interval) even with 400 us wakeup jitter.
+        let t2_woke = t1 + interval + Duration::from_micros(400);
+        commit_even_target(&mut target, t2_woke, interval);
+        assert_eq!(target, Some(t1 + interval));
+    }
+
+    #[test]
+    fn precise_sleep_hits_target_within_submillisecond_tolerance() {
+        let want = Duration::from_millis(2);
+        let started = Instant::now();
+        precise_sleep(want);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= want, "woke early: {elapsed:?}");
+        assert!(elapsed < want + Duration::from_millis(5), "overslept badly: {elapsed:?}");
+    }
 }

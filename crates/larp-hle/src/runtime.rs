@@ -218,5 +218,27 @@ pub fn use_console_timers() {
             size_of_val(&keep) as u32,
         );
         timeBeginPeriod(1);
+        // Request 0.5 ms (5,000 * 100 ns) Windows kernel timer resolution so
+        // short waits (`Sleep(1)`, `Condvar::wait_timeout`, `WaitForSingleObject`)
+        // cut wakeup jitter in half compared to `timeBeginPeriod(1)`.
+        type NtSetTimerResolutionFn = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+        let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            c"ntdll.dll".as_ptr().cast(),
+        );
+        if !ntdll.is_null()
+            && let Some(proc) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                ntdll,
+                c"NtSetTimerResolution".as_ptr().cast(),
+            )
+        {
+            let set_res: NtSetTimerResolutionFn = std::mem::transmute(proc);
+            let mut current_100ns: u32 = 0;
+            if set_res(5_000, 1, &raw mut current_100ns) >= 0 {
+                tracing::info!(
+                    timer_us = current_100ns / 10,
+                    "host timer: sub-millisecond kernel clock active (NtSetTimerResolution 0.5ms)"
+                );
+            }
+        }
     }
 }

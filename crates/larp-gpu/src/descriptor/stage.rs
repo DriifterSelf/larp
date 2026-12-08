@@ -1013,7 +1013,7 @@ struct Named {
     /// Entries never given out start here.
     next: u32,
 }
-static NAMED: Mutex<Option<Named>> = Mutex::new(None);
+static NAMED: RwLock<Option<Named>> = RwLock::new(None);
 
 /// The entry of [`PLACED_TABLE`] for the record words `key` of a view of
 /// what lies at `place` (a placed texture, a mip handle, a piece of a
@@ -1021,7 +1021,19 @@ static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 /// generation. Called at the title's write of the
 /// view; none when the table is full.
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
-    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    // Fast lock-shared read path for already-named views across concurrent
+    // recording threads (`N::NamedAgain`).
+    {
+        let guard = NAMED.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(named) = guard.as_ref()
+            && let Some(&found) = named.by_record.get(&key)
+        {
+            drop(guard);
+            count(N::NamedAgain);
+            return Some(found);
+        }
+    }
+    let mut named = NAMED.write().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
     if let Some(&found) = named.by_record.get(&key) {
         count(N::NamedAgain);
@@ -1055,7 +1067,15 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 /// no lock a making holds: the view an entry holds goes at the next
 /// [`sweep`], or when the entry's next view is made.
 pub(crate) fn left(start: u64, end: u64) {
-    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    // Skip exclusive write lock when no named view begins in `[start, end)`.
+    {
+        let guard = NAMED.read().unwrap_or_else(|e| e.into_inner());
+        let Some(named) = guard.as_ref() else { return };
+        if named.by_place.range(start..end).next().is_none() {
+            return;
+        }
+    }
+    let mut named = NAMED.write().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
     let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
     for place in places {
@@ -2553,7 +2573,7 @@ pub(crate) fn line(frames: f64) {
     for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
         kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
-    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
+    let named = NAMED.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
     tracing::debug!(
         "  entries of views of placed memory whose end is told (placed textures, mip handles, pieces of streamed \
          buffers) per frame: {:.1} given at a view's write and {:.1} writes of a record that had one ({:.1} of both \
@@ -2735,6 +2755,7 @@ mod tests {
             met: AtomicBool::new(false),
             resolved: None,
             texture: None,
+            is_texture: false,
             used: AtomicU64::new(0),
         })
     }
