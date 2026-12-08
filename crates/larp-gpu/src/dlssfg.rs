@@ -1204,6 +1204,71 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// What a late pacer lets go of when the title's next frame arrives first:
+/// the generated pictures, counted as `DROPPED`, and the title's own
+/// pictures, each counted as `LATE`, as the loop before this counted them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Late {
+    dropped: u64,
+    kept: u64,
+}
+
+/// Empties the queue, keeping its room, and counts what it held. Every
+/// `Shown::Kept` is the same picture (`Pictures::kept`), so the caller shows
+/// it once however many waited; a queue with none shows nothing.
+fn take_late(waiting: &mut VecDeque<(Instant, Shown)>) -> Late {
+    let kept = waiting.iter().filter(|&&(_, shown)| shown == Shown::Kept).count() as u64;
+    let late = Late { dropped: waiting.len() as u64 - kept, kept };
+    waiting.clear();
+    late
+}
+
+#[cfg(test)]
+#[test]
+fn catch_up_reuses_the_picture_queue_across_frames() {
+    let now = Instant::now();
+    let mut waiting = VecDeque::with_capacity(5);
+    let capacity = waiting.capacity();
+    for pending in [0u64, 1, 5, 2, 0] {
+        for index in 1..pending {
+            waiting.push_back((now, Shown::Generated(index as usize)));
+        }
+        if pending > 0 {
+            waiting.push_back((now, Shown::Kept));
+        }
+        let want = Late { dropped: pending.saturating_sub(1), kept: u64::from(pending > 0) };
+        assert_eq!(take_late(&mut waiting), want);
+        assert!(waiting.is_empty());
+        assert_eq!(waiting.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn catch_up_counts_each_kept_picture_of_a_backlog_as_late() {
+    let now = Instant::now();
+    let batch = |waiting: &mut VecDeque<(Instant, Shown)>, each: usize| {
+        for k in 1..each {
+            waiting.push_back((now, Shown::Generated(k)));
+        }
+        waiting.push_back((now, Shown::Kept));
+    };
+    // Three title frames behind, of 3, 2 and 4 pictures each: every title
+    // picture is late and every generated one dropped, as the loop counted.
+    let mut waiting = VecDeque::new();
+    for each in [3, 2, 4] {
+        batch(&mut waiting, each);
+    }
+    let capacity = waiting.capacity();
+    assert_eq!(take_late(&mut waiting), Late { dropped: 2 + 1 + 3, kept: 3 });
+    assert!(waiting.is_empty());
+    assert_eq!(waiting.capacity(), capacity);
+    // A queue cut before its title picture (no `Kept` at the end) only drops.
+    waiting.push_back((now, Shown::Generated(1)));
+    waiting.push_back((now, Shown::Generated(2)));
+    assert_eq!(take_late(&mut waiting), Late { dropped: 2, kept: 0 });
+}
+
 #[cfg(test)]
 #[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
@@ -1476,17 +1541,12 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
-        let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
-            match shown {
-                Shown::Generated(_) => {
-                    DROPPED.fetch_add(1, Relaxed);
-                }
-                Shown::Kept => {
-                    LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
-                }
-            }
+        let late = take_late(&mut self.waiting);
+        DROPPED.fetch_add(late.dropped, Relaxed);
+        if late.kept != 0 {
+            LATE.fetch_add(late.kept, Relaxed);
+            // The same picture however many waited: shown once.
+            self.show(host, Shown::Kept);
         }
     }
 
