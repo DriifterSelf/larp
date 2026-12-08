@@ -365,11 +365,7 @@ fn run(job: Job) {
                 // SAFETY: mono 1024-sample convolution stream; the title's
                 // output holds one `BLOCK_SIZE` block.
                 let output = unsafe { std::slice::from_raw_parts_mut(output, BLOCK_SIZE) };
-                if reverb_enabled() {
-                    conv.process(input, output, gains);
-                } else {
-                    dry_passthrough(input, output, gains);
-                }
+                conv.process(input, output, gains);
             }
             _ => {
                 let samples = (s.frames * s.channels) as usize;

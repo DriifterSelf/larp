@@ -153,7 +153,8 @@ impl Pending {
         // The driver's compiler crashed on this pipeline before: never made,
         // without waking a worker. Ported from RedHex, from eikkapine/jaxe
         // amd 09023980 (larp #208: amdxc64.dll+0x861b9f).
-        if is_bad_key(&self.key) {
+        let key = self.key.to_string();
+        if is_bad_key(&key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)");
             let _ = self.made.set(None);
@@ -3039,14 +3040,15 @@ fn lost(slot: usize) {
     };
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
     tracing::error!(
-        key = p.key,
+        key = %p.key,
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (larp #208; LARP_COMPILER_GUARD=0: not caught)"
     );
     // Left out for the rest of this run either way.
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
+    let key = p.key.to_string();
+    let known = bad_keys(|keys| !keys.insert(key.clone()));
     if !known
         && let Some(dir) = super::blobs::dir()
     {
@@ -3059,10 +3061,10 @@ fn lost(slot: usize) {
         // reader of the file takes as an entry); a second crash of the same
         // pipeline under the same fingerprint, in a later run, lists it.
         let listed = std::fs::read_to_string(&path).unwrap_or_default();
-        let line = if has_strike(&listed, &p.key, &fingerprint) {
-            format_bad_entry(&p.key, &fingerprint, &format!("ended the compiler in two runs: {:?}", p.shaders))
+        let line = if has_strike(&listed, &key, &fingerprint) {
+            format_bad_entry(&key, &fingerprint, &format!("ended the compiler in two runs: {:?}", p.shaders))
         } else {
-            strike_line(&p.key, &fingerprint, &format!("{:?}", p.shaders))
+            strike_line(&key, &fingerprint, &format!("{:?}", p.shaders))
         };
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(f, "{line}");

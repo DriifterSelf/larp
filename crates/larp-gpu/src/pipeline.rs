@@ -253,6 +253,7 @@ impl Shader {
             persisted: std::sync::atomic::AtomicBool::new(false),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            builder: OnceLock::new(),
         }
     }
 

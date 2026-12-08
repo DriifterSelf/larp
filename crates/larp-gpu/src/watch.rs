@@ -683,7 +683,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     // Re-acquire `JOURNAL.write()` briefly to publish newly guarded dirty pages.
     let mut j = journal_write();
-    let now = bump_asked(j);
+    let now = bump_asked(&mut j);
     let mut had_pending = false;
     if HAS_PENDING_GUARD_PAGES.load(Ordering::Acquire) {
         let mut pending = PENDING_GUARD_PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -702,12 +702,6 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     trim_found(&mut j.found);
     Some((
-        now,
-        j.written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
         now,
         j.written
             .range(first..last)
