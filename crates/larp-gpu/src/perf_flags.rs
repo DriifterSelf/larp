@@ -76,9 +76,41 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Whether an opt-in flag is explicitly enabled: trimmed value is set and not
+/// `0` / `off` / `false` / `no` / empty.
+fn flag_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| {
+            !v.is_empty()
+                && v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
+/// The fed heap's copies as one compute scatter (`crate::heapscatter`)
+/// instead of a `CopyBufferRegion` call each. Opt-in (`LARP_OPT_HEAP_SCATTER=1`,
+/// default off); promote to default ON after hardware soak across Windows
+/// NVIDIA/AMD and Linux/Proton, or remove if superseded.
+#[inline]
+pub(crate) fn opt_heap_scatter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_opt_in(std::env::var_os("LARP_OPT_HEAP_SCATTER").as_deref());
+        tracing::info!(
+            on,
+            "perf: fed heap copies as one compute scatter (LARP_OPT_HEAP_SCATTER, opt-in)"
+        );
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, flag_opt_in};
     use std::ffi::OsStr;
 
     #[test]
@@ -95,6 +127,23 @@ mod tests {
             assert!(
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
+            );
+        }
+    }
+
+    #[test]
+    fn opt_in_flags_default_off_and_require_explicit_enable() {
+        assert!(!flag_opt_in(None));
+        for v in ["", "  ", "0", "0 ", "off", "OFF", "false", "NO", "\t0\r\n"] {
+            assert!(
+                !flag_opt_in(Some(OsStr::new(v))),
+                "{v:?} should leave opt-in flag off"
+            );
+        }
+        for v in ["1", "1 ", " 1", "on", "ON", "true", "yes"] {
+            assert!(
+                flag_opt_in(Some(OsStr::new(v))),
+                "{v:?} should enable opt-in flag"
             );
         }
     }

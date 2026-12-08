@@ -138,6 +138,8 @@
     "look.start.graphics_preset.label": "Пресет производительности",
     "look.start.haptics_gain.about": "Усиление вибромоторов (в дБ) для USB PadHaptics DualSense на лету. По умолчанию: +8 дБ.",
     "look.start.haptics_gain.label": "Усиление тактильной отдачи DualSense",
+    "look.start.heap_scatter.about": "Заменяет тысячи вызовов CPU CopyBufferRegion в питаемой графической куче одним compute scatter проходом на GPU за отправку (LARP_OPT_HEAP_SCATTER). При следующем запуске.",
+    "look.start.heap_scatter.label": "Compute scatter кучи (эксперим.)",
     "look.start.invert_y.about": "Движение мыши вперёд опускает камеру вниз.",
     "look.start.invert_y.label": "Инверсия оси Y мыши",
     "look.start.mfg_unlocker.about": "Включает встроенный разблокировщик мультигенерации кадров (от 2x до 6x на RTX 40/50) и загружает внешнюю DLL из папки mfg\\, если она есть (RTX 30/20, нужны файлы NVIDIA Streamline в папке streamline).",

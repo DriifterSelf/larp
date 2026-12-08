@@ -143,6 +143,8 @@
         "look.start.graphics_preset.label": "效能預設",
         "look.start.haptics_gain.about": "DualSense USB PadHaptics 致動器的即時增益（dB）。預設 +8 dB。",
         "look.start.haptics_gain.label": "DualSense 觸覺增益",
+        "look.start.heap_scatter.about": "以每次送出的一組 GPU 運算散射分派取代數千次 CPU CopyBufferRegion 呼叫（LARP_OPT_HEAP_SCATTER）。實驗性；下次啟動生效。",
+        "look.start.heap_scatter.label": "饋送堆積運算散射（實驗性）",
         "look.start.invert_y.about": "向前移動滑鼠會向下看。",
         "look.start.invert_y.label": "反轉滑鼠 Y 軸",
         "look.start.mfg_unlocker.about": "載入多影格生成解鎖器（mfg 資料夾中的 winmm.dll），用於不支援 DLSS 多影格生成的顯示卡。需要在 streamline 資料夾中放入 NVIDIA Streamline 的檔案（sl.interposer.dll 及其外掛）。",

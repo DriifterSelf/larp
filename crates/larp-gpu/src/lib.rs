@@ -33,6 +33,7 @@ mod hostmem;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
+mod heapscatter;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;

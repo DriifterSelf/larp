@@ -1806,6 +1806,14 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
+    if crate::heapscatter::on() && crate::heapscatter::send(number, &queued, &buffer) {
+        for q in queued {
+            if q.arena.is_none() {
+                crate::host::retire(q.buffer);
+            }
+        }
+        return;
+    }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued

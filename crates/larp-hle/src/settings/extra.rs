@@ -192,6 +192,7 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: None,
     },
+    Start { key: "heap_scatter", store: Store::Menu, values: OFF_ON, first: Some("LARP_OPT_HEAP_SCATTER") },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {

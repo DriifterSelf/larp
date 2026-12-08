@@ -668,7 +668,7 @@ fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
     true
 }
 
-fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
+pub(crate) fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
     }
@@ -7658,6 +7658,11 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+#[inline]
+fn small_and_heap_copy_total(pieces: usize, up: usize, heap: usize, scattered: bool) -> usize {
+    pieces + up + if scattered { 0 } else { heap }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -8006,13 +8011,29 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
-        if total > 0 {
+        // The fed heap's copies as one compute scatter (`crate::heapscatter`),
+        // beside the copy queue: the other classes write other buffers. If
+        // scatter cannot take this batch (e.g. a 32-bit offset overflow), fall
+        // back cleanly to the copy queue. Standalone upload buffers are still
+        // retired either way.
+        let scattered = match heap {
+            Some((ref queued, ref buffer)) if crate::heapscatter::on() => {
+                crate::heapscatter::send(number, queued, buffer)
+            }
+            _ => false,
+        };
+        let copy_total = small_and_heap_copy_total(
+            pieces.len(),
+            up.len(),
+            heap.as_ref().map_or(0, |(q, _)| q.len()),
+            scattered,
+        );
+        if copy_total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(copy_total);
             for c in &pieces {
                 copies.push(CopyRef {
                     class: c.class,
@@ -8033,7 +8054,7 @@ impl Host {
                     len: send.len,
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
+            if !scattered && let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
                     copies.push(CopyRef {
                         class: CopyClass::Heap,
@@ -8050,6 +8071,8 @@ impl Host {
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
+        }
+        if copy_total > 0 || heap.is_some() {
             let mut retired_bytes: usize = pieces
                 .iter()
                 .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
@@ -8393,6 +8416,9 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        // Behind the fed heap's scatter too, where it takes the heap's
+        // copies in place of the copy queue (`crate::heapscatter`).
+        crate::heapscatter::behind(&self.queues[queue], queue);
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -14737,6 +14763,7 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
+        crate::heapscatter::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -19233,6 +19260,14 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+
+    #[test]
+    fn small_and_heap_copy_total_excludes_heap_when_scattered() {
+        assert_eq!(small_and_heap_copy_total(0, 0, 15_000, true), 0);
+        assert_eq!(small_and_heap_copy_total(4, 2, 15_000, true), 6);
+        assert_eq!(small_and_heap_copy_total(0, 0, 15_000, false), 15_000);
+        assert_eq!(small_and_heap_copy_total(4, 2, 15_000, false), 15_006);
     }
 }
 

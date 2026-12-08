@@ -140,6 +140,8 @@
         "look.start.graphics_preset.label": "Profil wydajności",
         "look.start.haptics_gain.about": "Wzmocnienie na żywo (w dB) dla haptyki USB PadHaptics w DualSense. Domyślnie +8 dB.",
         "look.start.haptics_gain.label": "Wzmocnienie haptyki DualSense",
+        "look.start.heap_scatter.about": "Zastępuje tysiące wywołań CopyBufferRegion w CPU jednym przebiegiem GPU compute scatter na wysyłkę (LARP_OPT_HEAP_SCATTER). Eksperymentalne; działa od następnego startu.",
+        "look.start.heap_scatter.label": "Compute scatter sterty (eksperymentalne)",
         "look.start.invert_y.about": "Ruch myszy do przodu kieruje widok w dół.",
         "look.start.invert_y.label": "Odwróć oś Y myszy",
         "look.start.mfg_unlocker.about": "Włącza wbudowane odblokowanie generowania wielu klatek (2x do 6x na RTX 40/50) i wczytuje zewnętrzną bibliotekę DLL z folderu mfg\\, jeśli istnieje (RTX 30/20, wymaga plików NVIDIA Streamline w folderze streamline).",

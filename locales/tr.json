@@ -141,6 +141,8 @@
         "look.start.graphics_preset.label": "Performans profili",
         "look.start.haptics_gain.about": "USB DualSense PadHaptics aktüatörleri için canlı ses kazancı (dB). Varsayılan +8 dB’dir.",
         "look.start.haptics_gain.label": "DualSense haptics kazancı",
+        "look.start.heap_scatter.about": "Beslemeli grafik yığınındaki binlerce CPU CopyBufferRegion çağrısını gönderim başına tek GPU compute scatter dağıtımıyla değiştirir (LARP_OPT_HEAP_SCATTER). Deneyseldir; bir sonraki başlatmada uygulanır.",
+        "look.start.heap_scatter.label": "Beslemeli yığın compute dağıtımı (deneysel)",
         "look.start.invert_y.about": "Fareyi ileri itmek aşağı bakar.",
         "look.start.invert_y.label": "Fare Y eksenini ters çevir",
         "look.start.mfg_unlocker.about": "Çoklu kare üretimi kilit açıcıyı yükler (mfg klasöründeki winmm.dll); DLSS çoklu kare üretimi olmayan kartlar için. streamline klasöründe NVIDIA Streamline dosyaları (sl.interposer.dll ve eklentileri) gerekir.",
