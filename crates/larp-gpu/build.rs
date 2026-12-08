@@ -6,12 +6,11 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    cc::Build::new()
-        .cpp(true)
-        .std("c++17")
-        .include("d3d12ma")
-        .file("d3d12ma/D3D12MemAlloc.cpp")
-        .file("d3d12ma/shim.cpp")
-        .warnings(false)
-        .compile("larp_d3d12ma");
+    let mut build = cc::Build::new();
+    build.cpp(true).std("c++17").include("d3d12ma").file("d3d12ma/D3D12MemAlloc.cpp").file("d3d12ma/shim.cpp");
+    // The tests' helpers (`test-shim`: on for this crate's tests only, see Cargo.toml).
+    if std::env::var_os("CARGO_FEATURE_TEST_SHIM").is_some() {
+        build.file("d3d12ma/test_shim.cpp");
+    }
+    build.warnings(false).compile("larp_d3d12ma");
 }
