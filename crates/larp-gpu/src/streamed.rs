@@ -50,7 +50,22 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use smallvec::SmallVec;
+
 use crate::finals::{Class, Ended};
+
+// Avoid heap allocation for up to 16 placement chunks; larger batches spill.
+type PlacementChunks = SmallVec<[(usize, usize); 16]>;
+
+fn placement_chunks(chunks: &[(usize, usize)]) -> PlacementChunks {
+    let mut filtered = PlacementChunks::new();
+    for &(title, size) in chunks {
+        if title != 0 && size != 0 {
+            filtered.push((title, size));
+        }
+    }
+    filtered
+}
 
 /// The pager's windows, as the title's globals hold them at a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +147,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
-    let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
+    let chunks = placement_chunks(chunks);
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
     crate::mips::placed_arena_textures(&chunks);
@@ -291,5 +306,91 @@ pub(crate) fn report(frames: f64) {
             ever(Class::Streamed, EVER_CHANGED),
             ever(Class::Streamed, EVER_UNREADABLE),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placement_chunks;
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn placement_chunks_filter_zero_ranges_without_spilling() {
+        let mut input = vec![(0, 4096); 64];
+        input[5] = (1, 4096);
+        input[50] = (3, 8192);
+        let chunks = placement_chunks(&input);
+
+        assert_eq!(chunks.as_slice(), &[(1, 4096), (3, 8192)]);
+        assert!(!chunks.spilled());
+    }
+
+    #[test]
+    fn placement_chunks_spill_for_large_maps_without_losing_order() {
+        let input: Vec<_> = (1..=17).map(|title| (title, 4096)).collect();
+        let chunks = placement_chunks(&input);
+
+        assert!(chunks.spilled());
+        assert_eq!(chunks.len(), input.len());
+        assert_eq!(chunks.first(), Some(&(1, 4096)));
+        assert_eq!(chunks.last(), Some(&(17, 4096)));
+    }
+
+    fn sample_vec(input: &[(usize, usize)], iterations: usize) -> Duration {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let chunks: Vec<_> = input.iter().copied()
+                .filter(|&(title, size)| title != 0 && size != 0).collect();
+            black_box(chunks);
+        }
+        start.elapsed()
+    }
+
+    fn sample_smallvec(input: &[(usize, usize)], iterations: usize) -> Duration {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            black_box(placement_chunks(input));
+        }
+        start.elapsed()
+    }
+
+    fn median(mut samples: Vec<Duration>) -> Duration {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    #[test]
+    #[ignore = "manual A/B: cargo test --release -p larp-gpu streamed::tests::placement_chunk_filter_vec_vs_smallvec_ab -- --ignored --nocapture"]
+    fn placement_chunk_filter_vec_vs_smallvec_ab() {
+        const ITERATIONS: usize = 200_000;
+        const SAMPLES: usize = 7;
+
+        for count in [1, 4, 8, 16, 32, 64] {
+            let input: Vec<_> = (1..=count).map(|title| (title, 4096)).collect();
+            let _ = sample_vec(&input, 2_000);
+            let _ = sample_smallvec(&input, 2_000);
+            let mut vec_samples = Vec::with_capacity(SAMPLES);
+            let mut smallvec_samples = Vec::with_capacity(SAMPLES);
+
+            for sample in 0..SAMPLES {
+                if sample % 2 == 0 {
+                    vec_samples.push(sample_vec(&input, ITERATIONS));
+                    smallvec_samples.push(sample_smallvec(&input, ITERATIONS));
+                } else {
+                    smallvec_samples.push(sample_smallvec(&input, ITERATIONS));
+                    vec_samples.push(sample_vec(&input, ITERATIONS));
+                }
+            }
+
+            let vec_elapsed = median(vec_samples);
+            let smallvec_elapsed = median(smallvec_samples);
+            let chunks = placement_chunks(&input);
+            eprintln!(
+                "chunks={count}: spilled={}, Vec={vec_elapsed:?}, SmallVec={smallvec_elapsed:?}, speedup={:.2}x",
+                chunks.spilled(),
+                vec_elapsed.as_secs_f64() / smallvec_elapsed.as_secs_f64()
+            );
+        }
     }
 }
