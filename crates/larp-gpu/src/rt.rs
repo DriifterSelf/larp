@@ -1150,7 +1150,7 @@ fn end_at(at: u64) {
 fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again.
     if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
-        crate::host::retire(old);
+        crate::host::retire_release(0, old);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1370,7 +1370,7 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(b.resource);
+            crate::host::retire_release(usize::try_from(b.len).unwrap_or(usize::MAX), b.resource);
         }
     }
 }
@@ -1565,8 +1565,12 @@ pub(crate) fn freed(at: u64) -> bool {
         }
         arrays_end(at, block.len);
         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
-        // (a reserved block's memory goes once no span of it is left either)
-        crate::host::retire((block.resource, block.sparse));
+        // (a reserved block's memory goes once no span of it is left either;
+        // preserve left-to-right tuple drop order: resource before sparse)
+        crate::host::retire_release(
+            usize::try_from(block.width).unwrap_or(usize::MAX),
+            (block.resource, block.sparse),
+        );
         return false;
     }
     if !title {
@@ -1758,7 +1762,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
-        crate::host::retire(old);
+        crate::host::retire_release(0, old);
     }
     Some(resource)
 }
@@ -1776,8 +1780,8 @@ fn shown_built(
     holds: &Option<Arc<Holds>>,
 ) {
     {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
+        let mut guard = heap_slots();
+        if let Some(s) = guard.as_mut()
             && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
         {
             // Built in place: the slots show this buffer already, and keep what it holds now
@@ -1786,13 +1790,19 @@ fn shown_built(
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
+            let mut retired_holds = Vec::new();
+            let mut retired_spans = Vec::new();
             for now in shown.filter(|n| n.gpu == gpu) {
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
+                    retired_holds.push(old);
                 }
                 if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
+                    retired_spans.push(old);
                 }
+            }
+            drop(guard);
+            if !retired_holds.is_empty() || !retired_spans.is_empty() {
+                crate::host::retire_release(0, (retired_holds, retired_spans));
             }
             return;
         }
@@ -1814,31 +1824,40 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
-        let handles: Vec<u64> = {
+        let (retired_built, handles): (Option<Shown>, Vec<u64>) = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
-            if let Some(old) = s.built.insert(self.dest, shown) {
-                crate::host::retire(old);
-            }
-            s.by_handle
+            let retired_built = s.built.insert(self.dest, shown);
+            let handles = s
+                .by_handle
                 .iter()
                 .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
                 .map(|(&h, _)| h)
-                .collect()
+                .collect();
+            (retired_built, handles)
         };
+        if let Some(old) = retired_built {
+            crate::host::retire_release(0, old);
+        }
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
         if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
+            let mut retired_stale = Vec::new();
+            {
+                let mut s = heap_slots();
+                if let Some(s) = s.as_mut() {
+                    for h in &stale {
+                        if let Some((_, Some(old))) = s.by_handle.remove(h) {
+                            retired_stale.push(old);
+                        }
                     }
                 }
+            }
+            if !retired_stale.is_empty() {
+                crate::host::retire_release(0, retired_stale);
             }
         }
         for handle in now {
@@ -1868,16 +1887,20 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
+    let mut retired_stale = Vec::new();
     let unmade: Vec<u64> = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
         for h in &stale {
             if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
+                retired_stale.push(old);
             }
         }
         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
     };
+    if !retired_stale.is_empty() {
+        crate::host::retire_release(0, retired_stale);
+    }
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }

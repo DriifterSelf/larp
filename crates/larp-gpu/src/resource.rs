@@ -390,6 +390,13 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
+impl Twin {
+    /// Approximate host memory bytes of this twin's textures.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.colour.bytes() + self.plane.as_ref().map_or(0, |p| p.bytes())
+    }
+}
+
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -2154,6 +2161,11 @@ impl HostTexture {
         self.list_wrote.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Bytes of the host texture allocation.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     /// Diagnostics: whether a list recorded it in a write state since the
     /// last ask.
     #[cfg(feature = "diagnostics")]
@@ -2676,12 +2688,19 @@ impl Drop for Resource {
             }
         }
         // A running submission may still read the host copy (and a depth
-        // texture's colour twin).
+        // texture's colour twin); both are release-only Arc/COM drops.
         if let Some((host, twin)) = made {
-            crate::host::retire(host);
-            if let Some(twin) = twin {
-                crate::host::retire(twin);
+            let mut bytes = if std::sync::Arc::strong_count(&host) == 1 {
+                usize::try_from(host.bytes()).unwrap_or(usize::MAX)
+            } else {
+                0
+            };
+            if let Some(ref twin) = twin
+                && std::sync::Arc::strong_count(twin) == 1
+            {
+                bytes = bytes.saturating_add(usize::try_from(twin.bytes()).unwrap_or(usize::MAX));
             }
+            crate::host::retire_release(bytes, (host, twin));
         }
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);

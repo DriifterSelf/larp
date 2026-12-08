@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Condvar, Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -450,58 +450,89 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
             ));
         }
     }
-    let mut j = journal_write();
-    let j = &mut *j;
-    // Re-check after acquiring the write lock.
-    if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
-    }
-    let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
-    let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // A known view: the asking would fail.
+    // Check `known_view` safely before acquiring `JOURNAL.write()` so
+    // view-memory refreshes never hold the journal lock across `guard()`.
     let view = known_view(&guards(), first);
     if view {
         crate::vmcalls::spared();
-    }
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = view || crate::vmcalls::timed(
-        || unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                j.found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-    ) != 0;
-    #[cfg(feature = "diagnostics")]
-    if !view {
-        calls::note(1, first, last, failed);
-        calls::covered(first, last, start, end);
-    }
-    let guarded = if failed {
-        count = 0;
-        #[cfg(feature = "diagnostics")]
-        let guarding = std::time::Instant::now();
-        let written = guard(first * PAGE, last * PAGE);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
-        written?
     } else {
-        Vec::new()
-    };
+        let mut j = journal_write();
+        let j = &mut *j;
+        // Re-check after acquiring the write lock.
+        if ahead_covers(&j.ahead, first, last) {
+            return Some((
+                j.ahead_asked,
+                j.written
+                    .range(first..last)
+                    .map(|(&p, &w)| (p, w))
+                    .collect(),
+            ));
+        }
+        let view_locked = known_view(&guards(), first);
+        if view_locked {
+            crate::vmcalls::spared();
+            // Drop `JOURNAL.write()` before calling `guard(...)`.
+        } else {
+            let mut count = (last - first) * PAGE / KERNEL_PAGE;
+            j.found.resize(count.max(j.found.len()), 0);
+            let mut granularity = 0;
+            // SAFETY: the answer buffer holds `count` entries.
+            let failed = crate::vmcalls::timed(
+                || unsafe {
+                    GetWriteWatch(
+                        WRITE_WATCH_FLAG_RESET,
+                        (first * PAGE) as *const _,
+                        (last - first) * PAGE,
+                        j.found.as_mut_ptr().cast(),
+                        &mut count,
+                        &mut granularity,
+                    )
+                },
+                |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+            ) != 0;
+            #[cfg(feature = "diagnostics")]
+            {
+                calls::note(1, first, last, failed);
+                calls::covered(first, last, start, end);
+            }
+            if !failed {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Watches, 1);
+                    add(C::WatchUs, started.elapsed().as_micros() as u64);
+                    slow(started.elapsed().as_micros() as u64);
+                }
+                j.asked += 1;
+                let now = j.asked;
+                let Journal { found, written, .. } = j;
+                let mut last_page = usize::MAX;
+                for &at in &found[..count] {
+                    let page = at / PAGE;
+                    if page != last_page {
+                        last_page = page;
+                        written.insert(page, now);
+                    }
+                }
+                return Some((
+                    now,
+                    written
+                        .range(first..last)
+                        .map(|(&p, &w)| (p, w))
+                        .collect(),
+                ));
+            }
+        }
+    }
+    // `JOURNAL.write()` is NOT held across `guard(...)`.
+    #[cfg(feature = "diagnostics")]
+    let guarding = std::time::Instant::now();
+    let guarded = guard(first * PAGE, last * PAGE);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
+    let guarded = guarded?;
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -509,28 +540,71 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
     }
+    // Re-acquire `JOURNAL.write()` briefly to publish newly guarded dirty pages.
+    let mut j = journal_write();
     j.asked += 1;
     let now = j.asked;
-    let Journal { found, written, .. } = j;
-    let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
-        if page != last_page {
-            last_page = page;
-            written.insert(page, now);
+    if HAS_PENDING_GUARD_PAGES.load(Ordering::Acquire) {
+        let mut pending = PENDING_GUARD_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for page in pending.drain(..) {
+            j.written.insert(page, now);
         }
+        HAS_PENDING_GUARD_PAGES.store(false, Ordering::Release);
     }
     for page in guarded {
-        written.insert(page, now);
+        j.written.insert(page, now);
     }
     Some((
         now,
-        written
+        j.written
             .range(first..last)
             .map(|(&p, &w)| (p, w))
             .collect(),
     ))
 }
+
+/// Dirty pages detected by `guard(...)` while `JOURNAL.write()` is released,
+/// flushed under `JOURNAL.write()` so concurrent view queries never miss them.
+static PENDING_GUARD_PAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static HAS_PENDING_GUARD_PAGES: AtomicBool = AtomicBool::new(false);
+
+/// Active `our_write` block ranges `[first, last)` currently executing outside
+/// [`GUARDS`], so `guard`/`protect` only wait when guarding an overlapping
+/// block range while unrelated faults, opens, and guards never stall.
+struct ActiveWrites {
+    next: u64,
+    spans: Vec<(u64, usize, usize)>,
+    waiting: usize,
+}
+
+impl ActiveWrites {
+    const fn new() -> Self {
+        Self { next: 0, spans: Vec::new(), waiting: 0 }
+    }
+
+    fn insert(&mut self, first: usize, last: usize) -> u64 {
+        self.next += 1;
+        self.spans.push((self.next, first, last));
+        self.next
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        if let Some(i) = self.spans.iter().position(|&(s, ..)| s == id) {
+            self.spans.swap_remove(i);
+        }
+        self.waiting > 0
+    }
+
+    fn overlaps(&self, first: usize, last: usize) -> bool {
+        first < last && self.spans.iter().any(|&(_, a, b)| a < last && first < b)
+    }
+
+    fn contains_block(&self, block: usize) -> bool {
+        self.spans.iter().any(|&(_, a, b)| a <= block && block < b)
+    }
+}
+
+static ACTIVE_WRITES_DONE: Condvar = Condvar::new();
 
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
@@ -561,6 +635,8 @@ struct Guards {
     guarded_at: BTreeMap<usize, std::time::Instant>,
     /// Hot blocks → until when they rest unguarded ([`hot`]).
     hot: BTreeMap<usize, std::time::Instant>,
+    /// Block ranges `[first, last)` currently being written inside `our_write`.
+    active_writes: ActiveWrites,
 }
 
 /// How long a block the title writes again soon after it was guarded is
@@ -600,6 +676,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     views: BTreeSet::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
+    active_writes: ActiveWrites::new(),
 });
 
 // The other addresses of a guarded block's bytes. The title shows some
@@ -786,6 +863,19 @@ fn missing_runs(set: &BTreeSet<usize>, first: usize, last: usize) -> Vec<(usize,
     runs
 }
 
+fn wait_for_active_writes(
+    mut g: std::sync::MutexGuard<'static, Guards>,
+    first: usize,
+    last: usize,
+) -> std::sync::MutexGuard<'static, Guards> {
+    while g.active_writes.overlaps(first, last) {
+        g.active_writes.waiting += 1;
+        g = ACTIVE_WRITES_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
+        g.active_writes.waiting -= 1;
+    }
+    g
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -819,7 +909,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     if !in_views {
         g.views.extend(first..last);
     }
-    Some(guard_view_locked(&mut g, first, last))
+    g = wait_for_active_writes(g, first, last);
+    let written = guard_view_locked(&mut g, first, last);
+    if !written.is_empty() {
+        let mut pending = PENDING_GUARD_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend_from_slice(&written);
+        HAS_PENDING_GUARD_PAGES.store(true, Ordering::Release);
+    }
+    Some(written)
 }
 
 /// [`guard`] for memory known to be a view, with `GUARDS` already held.
@@ -1082,6 +1179,12 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
         }
         for alias in aliases {
             let a = alias / BLOCK;
+            if g.active_writes.contains_block(a) {
+                // An active `our_write` is writing `a`: leave it writable and
+                // keep `block` dirty until the write completes.
+                g.clean.remove(&block);
+                continue;
+            }
             // Read-only already: guarded itself, or an alias of another.
             let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
             if !read_only && !set_block(a, PAGE_READONLY) {
@@ -1333,6 +1436,20 @@ fn write_told(at: usize, len: usize) {
 /// kernel's write goes through a read-only page and no guard sees it, so
 /// the copies that took the block before it keep the old bytes. Either
 /// way for good: the block stays clean.
+struct ActiveWriteGuard(u64);
+
+impl Drop for ActiveWriteGuard {
+    fn drop(&mut self) {
+        let notify = {
+            let mut g = guards();
+            g.active_writes.remove(self.0)
+        };
+        if notify {
+            ACTIVE_WRITES_DONE.notify_all();
+        }
+    }
+}
+
 pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
     // What shaders wrote, put back: not final any longer
     // (`crate::finals`; a title copy done here was told so already).
@@ -1344,12 +1461,19 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     // so they are counted and uploaded again, as for [`writing`].
     crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
-    #[cfg(feature = "diagnostics")]
-    unobserve(at, end);
+    let active = if at < end {
+        let first = at / BLOCK;
+        let last = end.div_ceil(BLOCK);
+        let mut g = guards();
+        open(&mut g, at, end);
+        #[cfg(feature = "diagnostics")]
+        unobserve(at, end);
+        Some(ActiveWriteGuard(g.active_writes.insert(first, last)))
+    } else {
+        None
+    };
     let r = write();
-    drop(g);
+    drop(active);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -1896,7 +2020,12 @@ pub(crate) fn observe(start: usize, end: usize) {
     let g = guards();
     let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
     for block in start / BLOCK..end.div_ceil(BLOCK) {
-        if g.protected.contains(&block) || g.absent.contains(&block) || g.views.contains(&block) || observed.contains_key(&block) {
+        if g.protected.contains(&block)
+            || g.absent.contains(&block)
+            || g.views.contains(&block)
+            || g.active_writes.contains_block(block)
+            || observed.contains_key(&block)
+        {
             continue;
         }
         let mut old = 0;
@@ -2086,6 +2215,7 @@ mod tests {
             views: BTreeSet::new(),
             guarded_at: BTreeMap::new(),
             hot: BTreeMap::new(),
+            active_writes: ActiveWrites::new(),
         }
     }
 
@@ -2493,5 +2623,114 @@ mod tests {
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
         );
+    }
+
+    #[test]
+    fn active_writes_tracks_overlaps_and_multi_writer_removals() {
+        let mut active = ActiveWrites::new();
+        assert!(!active.overlaps(0, 10));
+        assert!(!active.contains_block(5));
+
+        let id1 = active.insert(10, 15);
+        assert!(active.overlaps(5, 11));
+        assert!(active.overlaps(10, 15));
+        assert!(active.overlaps(14, 20));
+        assert!(active.overlaps(12, 13));
+        assert!(active.overlaps(0, 100));
+        assert!(!active.overlaps(0, 10));
+        assert!(!active.overlaps(15, 20));
+        assert!(!active.overlaps(12, 12));
+        assert!(!active.contains_block(9));
+        assert!(active.contains_block(10));
+        assert!(active.contains_block(14));
+        assert!(!active.contains_block(15));
+
+        let id2 = active.insert(12, 20);
+        assert!(!active.remove(id1));
+        assert!(!active.overlaps(10, 12));
+        assert!(active.overlaps(10, 13));
+        assert!(active.contains_block(12));
+        assert!(active.contains_block(19));
+
+        assert!(!active.remove(id2));
+        assert!(active.spans.is_empty());
+        assert!(!active.overlaps(0, 100));
+    }
+
+    #[test]
+    fn our_write_decouples_guards_lock_and_blocks_only_overlapping_waits() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().unwrap();
+
+        let in_write = Arc::new(Barrier::new(2));
+        let release_write = Arc::new(Barrier::new(2));
+        let write_block = 0x100usize;
+        let unrelated_block = 0x200usize;
+
+        let writer = {
+            let in_write = Arc::clone(&in_write);
+            let release_write = Arc::clone(&release_write);
+            std::thread::spawn(move || {
+                our_write(write_block * BLOCK, BLOCK, || {
+                    in_write.wait();
+                    release_write.wait();
+                });
+            })
+        };
+
+        in_write.wait();
+
+        // Unrelated `GUARDS` operations and non-overlapping waits must not stall.
+        {
+            let g = GUARDS.try_lock().expect("GUARDS must not be held during our_write callback");
+            assert!(g.active_writes.overlaps(write_block, write_block + 1));
+            assert!(!g.active_writes.overlaps(unrelated_block, unrelated_block + 1));
+            let g = wait_for_active_writes(g, unrelated_block, unrelated_block + 1);
+            drop(g);
+        }
+        assert_ne!(read_only_why(unrelated_block * BLOCK, BLOCK), 1);
+
+        // An overlapping wait blocks while `our_write` is active (sleeping on Condvar
+        // without holding `GUARDS`) and wakes once `our_write` exits.
+        let waiter_waiting = Arc::new(AtomicBool::new(false));
+        let waiter_done = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let waiter_waiting = Arc::clone(&waiter_waiting);
+            let waiter_done = Arc::clone(&waiter_done);
+            std::thread::spawn(move || {
+                let g = guards();
+                waiter_waiting.store(true, Ordering::SeqCst);
+                let _g = wait_for_active_writes(g, write_block, write_block + 2);
+                waiter_done.store(true, Ordering::SeqCst);
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !waiter_waiting.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        for _ in 0..64 {
+            std::thread::yield_now();
+        }
+        assert!(!waiter_done.load(Ordering::SeqCst));
+        // Even with the overlapping waiter asleep, `GUARDS` remains unlocked.
+        assert!(GUARDS.try_lock().is_ok());
+
+        release_write.wait();
+        writer.join().unwrap();
+        waiter.join().unwrap();
+        assert!(waiter_done.load(Ordering::SeqCst));
+        assert!(!guards().active_writes.overlaps(write_block, write_block + 1));
+
+        // Panic inside `our_write` callback must unwind and unregister the active span.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            our_write(write_block * BLOCK, BLOCK, || panic!("simulated write panic"));
+        }));
+        assert!(panicked.is_err());
+        assert!(!guards().active_writes.overlaps(write_block, write_block + 1));
     }
 }
