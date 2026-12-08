@@ -54,7 +54,7 @@ const NO_SWAP_CHAIN: u32 = 1 << 3;
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
-const HEADERS_VERSION: u32 = (4 << 22) | 2;
+const HEADERS_VERSION: u32 = (4 << 22) | 1;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
