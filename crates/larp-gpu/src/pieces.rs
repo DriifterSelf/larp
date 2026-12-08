@@ -134,10 +134,6 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
-/// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
-const UPLOAD: u64 = 32 << 20;
-const OWN_UPLOAD: u64 = 8 << 20;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
@@ -273,12 +269,6 @@ enum Rest {
     Own(u32),
 }
 
-struct Upload {
-    buffer: ID3D12Resource,
-    data: *mut u8,
-    used: u64,
-}
-
 /// Objects removed from `State` during [`State::settle`] to be dropped
 /// after releasing `STATE` (and offloaded to `larp-reaper` on the submit path).
 #[allow(dead_code)]
@@ -289,7 +279,6 @@ enum SettledDrop {
 // SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
 unsafe impl Send for SettledDrop {}
 
-#[derive(Default)]
 struct State {
     /// By first slot.
     buffers: BTreeMap<u32, Buffer>,
@@ -306,13 +295,32 @@ struct State {
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     bytes: u64,
-    upload: Option<Upload>,
+    staging: crate::staging::Staging,
     next_id: u64,
     large_made: u64,
     own_made: u64,
 }
-// SAFETY: D3D12 objects are free-threaded; the upload mapping is written
-// only by the thread that cut its range.
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            buffers: BTreeMap::new(),
+            taken: Vec::new(),
+            pieces: BTreeMap::new(),
+            by_system: Default::default(),
+            by_object: Default::default(),
+            resting: VecDeque::new(),
+            copies: Vec::new(),
+            bytes: 0,
+            staging: crate::staging::Staging::new("the pieces' upload memory", |_, _| {}),
+            next_id: 0,
+            large_made: 0,
+            own_made: 0,
+        }
+    }
+}
+// SAFETY: D3D12 objects are free-threaded; the staging arenas' mappings are
+// written only by the thread that cut its range.
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -652,93 +660,45 @@ impl State {
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
-
-    /// `len` bytes of upload memory, cut from the current upload buffer, or
-    /// what must be made first. `made`, memory made for an earlier `Want`
-    /// of the same `len`: a buffer of its own is taken; an upload buffer
-    /// replaces the current one only if that still lacks room. What is not
-    /// used any more (the made buffer, or the one it replaced) is handed
-    /// back, to be let go after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
-            return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
-                _ => Err(Want::Own(len)),
-            };
-        }
-        let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
-            match made {
-                Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
-                _ => return Err(Want::Upload),
-            }
-        } else {
-            made
-        };
-        let a = self.upload.as_mut().ok_or(Want::Upload)?;
-        let at = a.used;
-        a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
-    }
-}
-
-/// Upload memory a cut lacks ([`State::cut`]): a buffer of its own of that
-/// many bytes, or a new upload buffer.
-enum Want {
-    Own(u64),
-    Upload,
-}
-
-/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
-enum Made {
-    Own(ID3D12Resource, *mut u8),
-    Upload(Upload),
 }
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
-/// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+/// writes the bytes, and the staging arena index (none for an own buffer).
+type Cut = (ID3D12Resource, u64, *mut u8, Option<usize>);
 
-/// The upload memory `want` asks for. Called with no lock held: a creation
-/// is a driver call.
-fn make_upload(want: Want) -> Option<Made> {
-    let host = crate::host::host()?;
-    Some(match want {
-        Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
-        }
-        Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
-            crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
-        }
-    })
+/// `len` bytes of upload memory via `crate::staging::Staging`: the buffer,
+/// offset, CPU mapping, and staging arena index. `STATE` protects the table
+/// only: memory is made with `STATE` let go so submissions are not stalled.
+fn upload(len: u64) -> Option<Cut> {
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let want = {
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            match s.staging.cut_from(len, &mut made) {
+                Ok(piece) => {
+                    let cut = (piece.buffer, piece.offset, piece.data, piece.arena);
+                    drop(g);
+                    drop(made);
+                    return Some(cut);
+                }
+                Err(want) => want,
+            }
+        };
+        drop(made.take());
+        made = Some(want.make()?);
+    }
 }
 
-/// `len` bytes of upload memory: the buffer, the offset in it, where the
-/// CPU writes them. `STATE` protects the table only: memory to be made (a
-/// new upload buffer, or a buffer of its own over [`OWN_UPLOAD`]) is made
-/// with the lock let go ([`make_upload`]), so that a submission's [`take`]
-/// is not held up by a creation; then the lock is taken again and the cut
-/// made with the new memory, which replaces the current buffer only if that
-/// still lacks room (another cut may have made one meanwhile; the spare is
-/// let go after the lock).
-fn upload(len: u64) -> Option<Cut> {
-    let want = {
-        let mut g = state();
-        match g.get_or_insert_with(State::default).cut(len, None) {
-            Ok((cut, _)) => return Some(cut),
-            Err(want) => want,
-        }
+/// Releases idle upload arenas from `STATE`'s staging pool outside the lock.
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match STATE.try_lock() {
+        Ok(mut g) => g.as_mut().map(|s| s.staging.trim(finished, now)).unwrap_or_default(),
+        Err(_) => return,
     };
-    let made = make_upload(want)?;
-    let mut g = state();
-    let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
-    drop(g);
-    drop(spare);
-    Some(cut)
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "pieces: released idle upload arenas");
+    }
 }
 
 /// `n` units from the first free run that has them, tightening `max_free` to
@@ -948,7 +908,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
     wait_for_room(len as u64);
     let upload = upload(len as u64);
-    let Some((buffer, offset, data)) = upload else {
+    let Some((buffer, offset, data, arena)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(len as u64);
@@ -963,6 +923,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
+        s.staging.taken(arena, 0);
         s.bytes = s.bytes.saturating_sub(len as u64);
         return;
     };
@@ -974,6 +935,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         offset,
         at: offset_in + at,
         len: len as u64,
+        arena,
     });
     HAS_COPIES.store(true, Ordering::Release);
 }
@@ -1005,8 +967,8 @@ fn release_room(len: u64) {
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
-/// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+/// ahead of its lists), marked taken by submission `number`.
+pub(crate) fn take(number: u64) -> Vec<crate::host::CopyUp> {
     if !HAS_COPIES.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
     {
@@ -1016,6 +978,9 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let Some(s) = g.as_mut() else { return Vec::new() };
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
+    for c in &copies {
+        s.staging.taken(c.arena, number);
+    }
     HAS_COPIES.store(false, Ordering::Release);
     let had = s.bytes;
     s.bytes = 0;

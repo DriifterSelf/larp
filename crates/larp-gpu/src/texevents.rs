@@ -105,10 +105,6 @@ const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
-/// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
-const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -891,9 +887,10 @@ enum Bytes {
     Waiting,
     /// One thread is reading them.
     Reading,
-    /// In upload memory (the buffer and the offset in it; none: they could
-    /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    /// In upload memory (the buffer, offset, and staging arena index if not
+    /// an own buffer; none: they could not be detiled, no copy), with the
+    /// bytes counted against [`BOUND`].
+    Read(Option<(ID3D12Resource, u64, Option<usize>)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -970,7 +967,7 @@ fn read_late(late: &Late, by_drain: bool) {
             },
         )
     });
-    let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
+    let (Some(f), Some((buffer, offset, at, arena))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
@@ -984,14 +981,16 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !settle(Bytes::Read(detiled.then_some((buffer, offset, arena)), counted)) {
         // Released while it was read: the bytes may be anything.
+        cancel_upload(arena);
         add(READ_RELEASED, 1);
         return;
     }
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
+        cancel_upload(arena);
         add(NOT_DETILED, 1);
         return;
     }
@@ -1045,13 +1044,6 @@ fn send_late(late: &Arc<Late>) {
     }
 }
 
-struct Arena {
-    buffer: ID3D12Resource,
-    data: *mut u8,
-    used: u64,
-}
-
-#[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
@@ -1061,116 +1053,97 @@ struct Queue {
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
-    arena: Option<Arena>,
+    staging: crate::staging::Staging,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
 }
-// SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
-// only by the thread that cut the piece.
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            uploads: Vec::new(),
+            mirrors: Vec::new(),
+            unbind: Vec::new(),
+            bytes: 0,
+            staging: crate::staging::Staging::new_aligned(
+                "texture events' upload memory",
+                |_, _| {},
+                PLACEMENT,
+            ),
+            objects: Vec::new(),
+        }
+    }
+}
+// SAFETY: D3D12 objects are free-threaded; the staging arenas' mappings are
+// written only by the thread that cut the piece.
 unsafe impl Send for Queue {}
 
-/// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
-/// that many bytes, or a new arena.
-enum Want {
-    Own(u64),
-    Arena,
-}
-
-/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
-enum Made {
-    Own(ID3D12Resource, *mut u8),
-    Arena(Arena),
-}
-
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
-/// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+/// writes the bytes, and the staging arena index (none for an own buffer).
+type Cut = (ID3D12Resource, u64, *mut u8, Option<usize>);
 
-/// The upload memory `want` asks for. Called with no lock held: a creation
-/// is a driver call.
-fn make_upload(want: Want) -> Option<Made> {
-    let host = crate::host::host()?;
-    Some(match want {
-        Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
-        }
-        Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
-        }
-    })
-}
-
-impl Queue {
-    /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
-    /// what must be made first. `made`, memory made for an earlier `Want` of
-    /// the same `len`: a buffer of its own is taken; an arena replaces the
-    /// current one only if that still lacks room. What is not used any more
-    /// (the made arena, or the one it replaced) is handed back, to be let go
-    /// after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
-            return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
-                _ => Err(Want::Own(len)),
-            };
-        }
-        let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
-            match made {
-                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
-            }
-        } else {
-            made
-        };
-        let a = self.arena.as_mut().ok_or(Want::Arena)?;
-        let at = a.used;
-        a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
-    }
-}
-
-/// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
-/// queue with the cut in the same lock section. `may` decides under the
-/// lock whether to cut at all (`None` if not).
+/// `len` bytes of upload memory cut under `QUEUE` via `crate::staging::Staging`,
+/// and `then` run on the queue with the cut in the same lock section. `may`
+/// decides under the lock whether to cut at all (`None` if not).
 ///
-/// `QUEUE` protects the queue only: memory to be made (a new arena, or a
-/// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
-/// ([`make_upload`]), so that the drains are not held up by a creation;
-/// then the lock is taken again, `may` decided again, and the cut made
-/// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
+/// `QUEUE` protects the queue only: memory to be made is made with the lock
+/// let go, so that drains are not held up by a creation.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let q = g.get_or_insert_with(Queue::default);
-        if !may(q) {
-            return None;
-        }
-        match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
-        }
-    };
-    let made = make_upload(want)?;
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let q = g.get_or_insert_with(Queue::default);
-    if !may(q) {
-        drop(g);
-        drop(made);
-        return None;
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let want = {
+            let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let q = g.get_or_insert_with(Queue::default);
+            if !may(q) {
+                drop(g);
+                drop(made);
+                return None;
+            }
+            match q.staging.cut_from(len, &mut made) {
+                Ok(piece) => {
+                    let cut = (piece.buffer, piece.offset, piece.data, piece.arena);
+                    let r = then(q, cut);
+                    drop(g);
+                    drop(made);
+                    return Some(r);
+                }
+                Err(want) => want,
+            }
+        };
+        drop(made.take());
+        made = Some(want.make()?);
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
-    let r = then(q, cut);
-    drop(g);
-    drop(spare);
-    Some(r)
+}
+
+/// Releases idle upload arenas from `QUEUE`'s staging pool outside the lock.
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match QUEUE.try_lock() {
+        Ok(mut g) => g.as_mut().map(|q| q.staging.trim(finished, now)).unwrap_or_default(),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "texture events: released idle upload arenas");
+    }
+}
+
+/// Marks a cut upload piece as cancelled (never submitted to GPU).
+pub(crate) fn cancel_upload(arena: Option<usize>) {
+    if let Some(i) = arena {
+        with_queue(|q| q.staging.taken(Some(i), 0));
+    }
+}
+
+/// Marks arena-backed uploads as sent in submission `number`.
+pub(crate) fn sent_uploads(number: u64, arenas: &[usize]) {
+    if arenas.is_empty() {
+        return;
+    }
+    with_queue(|q| {
+        for &arena in arenas {
+            q.staging.taken(Some(arena), number);
+        }
+    });
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
@@ -1232,7 +1205,12 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        const READ_KEEP_MAX: usize = 4 << 20;
+        let out = (f(bytes), missing);
+        if read.capacity() > READ_KEEP_MAX {
+            *read = Vec::new();
+        }
+        out
     })
 }
 
@@ -2660,8 +2638,9 @@ pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
-/// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+/// buffer, the offset in it, where the CPU writes them, and the staging arena
+/// index (`crate::mips`).
+pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8, Option<usize>)> {
     upload_then(len, |_| true, |_, cut| cut)
 }
 
@@ -2706,7 +2685,12 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 let mut state = p.late.state();
                 match std::mem::replace(&mut *state, Bytes::Dropped) {
                     Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
+                    Bytes::Read(read, bytes) => {
+                        if let Some((_, _, arena)) = read {
+                            q.staging.taken(arena, 0);
+                        }
+                        freed += bytes;
+                    }
                     Bytes::Waiting | Bytes::Reading => {}
                 }
                 drop(state);
@@ -2793,6 +2777,7 @@ pub(crate) struct ObjectUpload {
     /// in it.
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    pub(crate) arena: Option<usize>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
@@ -3368,11 +3353,12 @@ fn feed_made(
         for (resource, kind, host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+            let Some((buffer, offset, data, arena)) = upload_then(f.total, |_| true, |_, cut| cut) else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
             if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+                cancel_upload(arena);
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -3393,7 +3379,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies, arena }));
             fed.push((resource, host));
         }
     });
@@ -3626,37 +3612,43 @@ fn fed_check(resource: crate::object::This) {
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
-/// back).
-pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+/// back), marked taken by `number`.
+pub(crate) fn take_objects(number: u64) -> Vec<ObjectUpload> {
+    with_queue(|q| {
+        let objects = std::mem::take(&mut q.objects);
+        for u in &objects {
+            q.staging.taken(u.arena, number);
+        }
+        objects
+    })
 }
 
 /// An upload a drain records.
 pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
-    /// The upload memory and the offset of its bytes, with the shape that
-    /// lays them out; none: no copy.
-    from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    /// The upload memory, offset of its bytes, staging arena index, and shape;
+    /// none: no copy.
+    from: Option<(ID3D12Resource, u64, Option<usize>, Arc<Shape>)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
 
 impl Upload {
-    /// Takes the upload buffer and its shape size when present.
-    pub(crate) fn into_buffer(self) -> Option<(ID3D12Resource, usize)> {
-        let (buffer, _, shape) = self.from?;
-        let bytes = shape
-            .footprints
-            .get()
-            .and_then(|f| f.as_ref())
-            .map_or(shape.size, |f| usize::try_from(f.total).unwrap_or(usize::MAX));
-        Some((buffer, bytes))
+    /// The upload memory it copies from, to hold until its submission
+    /// finished.
+    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
+        self.from.as_ref().map(|(buffer, ..)| buffer.clone())
+    }
+
+    /// The staging arena index, or `None` for an own buffer.
+    pub(crate) fn arena(&self) -> Option<usize> {
+        self.from.as_ref().and_then(|(_, _, arena, _)| *arena)
     }
 
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
-        let (buffer, offset, shape) = self.from.as_ref()?;
+        let (buffer, offset, _, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
         let copies = f
             .parts
@@ -3735,10 +3727,10 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
+            Bytes::Read(Some((buffer, offset, arena)), _) => Some((buffer, offset, arena, late.shape.clone())),
             _ => None,
         };
-        if let Some((_, _, shape)) = &from
+        if let Some((_, _, _, shape)) = &from
             && let Some(Some(f)) = shape.footprints.get()
         {
             add(COPIES, f.parts.len() as u64);
@@ -4975,5 +4967,24 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{READ, with_runs};
+
+    #[test]
+    fn with_runs_shrinks_oversized_tls_read_buffer() {
+        let (len, _) = with_runs(0, 5 << 20, &[], super::Reader::Thread, |buf| buf.len());
+        assert_eq!(len, 5 << 20);
+        READ.with(|read| assert!(read.borrow().capacity() <= (4 << 20)));
+
+        let (small_len, _) = with_runs(0, 1024, &[], super::Reader::Thread, |buf| buf.len());
+        assert_eq!(small_len, 1024);
+        READ.with(|read| {
+            let cap = read.borrow().capacity();
+            assert!((1024..=(4 << 20)).contains(&cap), "unexpected cap {cap}");
+        });
     }
 }

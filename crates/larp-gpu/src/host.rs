@@ -600,6 +600,7 @@ pub(crate) struct CopyUp {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    pub(crate) arena: Option<usize>,
 }
 
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
@@ -1268,6 +1269,10 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::texevents::trim_uploads(finished, now);
+    crate::pieces::trim_uploads(finished, now);
+    trim_host_list_spares(now);
+    crate::allocators::trim_idle(now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -3560,14 +3565,10 @@ pub(crate) struct HostList {
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
-    /// The work its indirect executions may still do (`indirect`): a
-    /// shader-writable word, zeroed when the list is submitted, and after
-    /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
-    /// The same words in the card's own memory ([`card_budget`]), which the
-    /// clamp uses instead when there is one: zeroed in the list before its
-    /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// The work its indirect executions may still do (`indirect`): mapped
+    /// host words (`mapped`) and optional device-local mirror (`card`),
+    /// returned to [`SPARE_BUDGET`] in [`HostList::clear`].
+    budget: Mutex<Option<BudgetBuffers>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -4358,9 +4359,9 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
+/// for one of the same (or fitting) size, with the return timestamp for idle trimming.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -4371,25 +4372,124 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
+    /// A kept thing fitting `[needed, max_bytes * 2]` (prefers exact `max_bytes`,
+    /// else smallest size >= `needed` within `2x max_bytes`), returning `(item, cap)`.
+    fn take_bucket(&mut self, needed: u64, max_bytes: u64) -> Option<(T, u64)> {
+        if let Some(at) = self.kept.iter().rposition(|(_, s, _)| *s == max_bytes) {
+            let (item, size, _) = self.kept.remove(at);
+            self.bytes -= size;
+            return Some((item, size));
+        }
+        let limit = max_bytes.saturating_mul(2);
+        let at = self
+            .kept
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s, _))| *s >= needed && *s <= limit)
+            .min_by_key(|(i, (_, s, _))| (*s, usize::MAX - *i))
+            .map(|(i, _)| i)?;
+        let (item, size, _) = self.kept.remove(at);
+        self.bytes -= size;
+        Some((item, size))
+    }
+
+    /// Most recently returned item regardless of size.
+    fn take_any(&mut self) -> Option<T> {
+        let (item, size, _) = self.kept.pop()?;
+        self.bytes -= size;
+        Some(item)
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
+    fn give(&mut self, thing: T, size: u64, most: u64, now_ms: u64) -> Option<T> {
+        if self.bytes.saturating_add(size) > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now_ms));
         None
+    }
+
+    /// Drains items idle for at least `idle_ms`, returning them to drop outside the lock.
+    fn trim_idle(&mut self, now_ms: u64, idle_ms: u64) -> Vec<T> {
+        let mut trimmed = Vec::new();
+        let mut keep = 0usize;
+        for i in 0..self.kept.len() {
+            if now_ms.saturating_sub(self.kept[i].2) >= idle_ms {
+                continue;
+            }
+            if keep != i {
+                self.kept.swap(keep, i);
+            }
+            keep += 1;
+        }
+        if keep < self.kept.len() {
+            for (item, size, _) in self.kept.drain(keep..) {
+                self.bytes -= size;
+                trimmed.push(item);
+            }
+        }
+        trimmed
     }
 }
 
+struct BudgetBuffers {
+    mapped: (ID3D12Resource, usize),
+    card: Option<ID3D12Resource>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; `mapped.1` is accessed only by
+// the list holding this pair while idle/recording/after completion.
+unsafe impl Send for BudgetBuffers {}
+
+fn budget_pair_bytes(pair: &BudgetBuffers) -> u64 {
+    if pair.card.is_some() { 128 << 10 } else { 64 << 10 }
+}
+
+fn indirect_bucket(bytes: u64) -> u64 {
+    let needed = bytes.max(64 << 10);
+    if needed <= (16 << 20) {
+        needed.next_power_of_two()
+    } else {
+        needed.next_multiple_of(64 << 10)
+    }
+}
+
+const SPARE_BUDGET_MOST: u64 = 16 << 20;
+const SPARE_CARD_CONSTANTS_MOST: u64 = 64 << 20;
+const SPARE_INDIRECT_MOST: u64 = 32 << 20;
+const HOST_LIST_SPARE_IDLE_MS: u64 = 10_000;
+
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+/// Idle indirect budget pairs returned by `HostList::clear`.
+static SPARE_BUDGET: Mutex<Spare<BudgetBuffers>> = Mutex::new(Spare::new());
+/// Idle 1 MiB card constant buffers returned by `HostList::clear`.
+static SPARE_CARD_CONSTANTS: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+/// Idle indirect argument scratch buffers returned by `HostList::clear`.
+static SPARE_INDIRECT: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+fn trim_host_list_spares(now_ms: u64) {
+    let dropped_budget = SPARE_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_idle(now_ms, HOST_LIST_SPARE_IDLE_MS);
+    let dropped_constants = SPARE_CARD_CONSTANTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_idle(now_ms, HOST_LIST_SPARE_IDLE_MS);
+    let dropped_indirect = SPARE_INDIRECT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_idle(now_ms, HOST_LIST_SPARE_IDLE_MS);
+    drop((dropped_budget, dropped_constants, dropped_indirect));
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -4421,11 +4521,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let now = now_ms();
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, SPARE_MOST, now) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -5136,6 +5237,17 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     fn reuse(&mut self) {
         if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
             *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+impl<T> Reuse for std::collections::BTreeSet<T> {
+    fn reuse(&mut self) {
+        let limit = KEEP_BYTES / std::mem::size_of::<T>().max(1);
+        if self.len() > limit {
+            *self = Self::new();
         } else {
             self.clear();
         }
@@ -7972,8 +8084,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
-                budget: OnceLock::new(),
-                card_budget: OnceLock::new(),
+                budget: Mutex::default(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
@@ -8131,7 +8242,8 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
+        let zeros = crate::ownedslab::take_zeros();
+        let pieces = crate::pieces::take(number);
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -8146,28 +8258,39 @@ impl Host {
             None
         };
         // The fed heap's copies as one compute scatter (`crate::heapscatter`),
-        // beside the copy queue: the other classes write other buffers. If
-        // scatter cannot take this batch (e.g. a 32-bit offset overflow), fall
-        // back cleanly to the copy queue. Standalone upload buffers are still
-        // retired either way.
+        // beside the copy queue: the other classes write other buffers.
         let scattered = match heap {
             Some((ref queued, ref buffer)) if crate::heapscatter::on() => {
                 crate::heapscatter::send(number, queued, buffer)
             }
             _ => false,
         };
-        let copy_total = small_and_heap_copy_total(
-            pieces.len(),
-            up.len(),
-            heap.as_ref().map_or(0, |(q, _)| q.len()),
-            scattered,
-        );
+        let zero_count = zeros.as_ref().map_or(0, |(_, items)| items.len());
+        let copy_total = zero_count
+            + small_and_heap_copy_total(
+                pieces.len(),
+                up.len(),
+                heap.as_ref().map_or(0, |(q, _)| q.len()),
+                scattered,
+            );
         if copy_total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(copy_total);
+            if let Some((zero_src, ref zero_items)) = zeros {
+                for (dst, at, len) in zero_items {
+                    copies.push(CopyRef {
+                        class: CopyClass::Taken,
+                        to: dst,
+                        from: zero_src,
+                        offset: 0,
+                        at: *at,
+                        len: *len,
+                    });
+                }
+            }
             for c in &pieces {
                 copies.push(CopyRef {
                     class: c.class,
@@ -8207,10 +8330,20 @@ impl Host {
             }
         }
         if copy_total > 0 || heap.is_some() {
-            let mut retired_bytes: usize = pieces
-                .iter()
-                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+            let mut retired_bytes: usize = 0;
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            for c in pieces {
+                if c.arena.is_none() {
+                    retired_bytes = retired_bytes.saturating_add(c.len as usize);
+                    retired_up.push(c.from);
+                }
+                retired_up.push(c.to);
+            }
+            if let Some((_, zero_items)) = zeros {
+                for (dst, ..) in zero_items {
+                    retired_up.push(dst);
+                }
+            }
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
                 Vec::with_capacity(up.len());
             for send in up {
@@ -8228,12 +8361,15 @@ impl Host {
                     }
                 }
             }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+            if !retired_up.is_empty() || !retired_shadows.is_empty() {
+                retire_release(retired_bytes, (retired_up, retired_shadows));
             }
         }
         if owned.is_empty() {
             return;
+        }
+        if zero_count > 0 {
+            self.behind_copies(crate::queues::GRAPHICS);
         }
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
@@ -8286,24 +8422,45 @@ impl Host {
 
     fn small_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_send");
+        let zeros = crate::ownedslab::take_zeros();
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
-        if owned.is_empty() {
+        if owned.is_empty() && zeros.is_none() {
             return;
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
-        if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
+        let zero_count = zeros.as_ref().map_or(0, |(_, items)| items.len());
+        if zero_count > 0 || !up.is_empty() {
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(zero_count + up.len());
+            if let Some((zero_src, ref zero_items)) = zeros {
+                for (dst, at, len) in zero_items {
+                    copies.push(CopyUp {
+                        class: CopyClass::Taken,
+                        to: dst.clone(),
+                        from: zero_src.clone(),
+                        offset: 0,
+                        at: *at,
+                        len: *len,
+                        arena: None,
+                    });
+                }
+            }
+            for send in &up {
+                copies.push(CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
                     at: 0,
                     len: send.len,
-                })
-                .collect();
+                    arena: None,
+                });
+            }
             self.copy_send(number, &copies);
+            if let Some((_, zero_items)) = zeros {
+                for (dst, ..) in zero_items {
+                    retire(dst);
+                }
+            }
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -8324,6 +8481,9 @@ impl Host {
         }
         if owned.is_empty() {
             return;
+        }
+        if zero_count > 0 {
+            self.behind_copies(crate::queues::GRAPHICS);
         }
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
         let Some((lease, list)) = self.small_list() else {
@@ -8601,7 +8761,7 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
+        let copies = crate::pieces::take(number);
         if copies.is_empty() {
             return;
         }
@@ -8610,11 +8770,25 @@ impl Host {
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
-        // queue runs behind the copies: the upload memory, and the buffer
-        // written (a piece's own buffer is let go when its piece's release
-        // has settled, which can be before the copy has run).
-        let retired_bytes: usize = copies.iter().fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
-        retire_release(retired_bytes, copies);
+        // queue runs behind the copies: own upload buffers and the buffer
+        // written (arena pieces are kept by Staging until `number` finishes).
+        if crate::perf_flags::opt_copy_batch() {
+            let mut own = Vec::with_capacity(copies.len() * 2);
+            for c in copies {
+                if c.arena.is_none() {
+                    own.push(c.from);
+                }
+                own.push(c.to);
+            }
+            retire(own);
+        } else {
+            for c in copies {
+                if c.arena.is_none() {
+                    retire(c.from);
+                }
+                retire(c.to);
+            }
+        }
     }
 
     /// Ahead of submission `number`'s lists: what waits in
@@ -8746,17 +8920,15 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        let mut retired_buffers = Vec::new();
-        let mut retired_bytes: usize = 0;
+        let mut sent_arenas = Vec::new();
         for upload in drained.uploads {
-            if let Some((buffer, bytes)) = upload.into_buffer() {
-                retired_bytes = retired_bytes.saturating_add(bytes);
-                retired_buffers.push(buffer);
+            if let Some(arena) = upload.arena() {
+                sent_arenas.push(arena);
+            } else if let Some(buffer) = upload.buffer() {
+                retire(buffer);
             }
         }
-        if !retired_buffers.is_empty() {
-            retire_release(retired_bytes, retired_buffers);
-        }
+        crate::texevents::sent_uploads(number, &sent_arenas);
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -8815,6 +8987,7 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut arenas = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -8823,8 +8996,13 @@ impl Host {
                 let mut barriers = Vec::new();
                 for op in &ops {
                     match op {
-                        Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
+                        Op::Upload { into, buffer, copies, arena } => {
+                            if arena.is_none() {
+                                buffers.push(buffer.clone());
+                            }
+                            if let Some(a) = arena {
+                                arenas.push(*a);
+                            }
                             let Some(i) = find(&mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
@@ -8908,6 +9086,7 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
+        crate::texevents::sent_uploads(number, &arenas);
         if !buffers.is_empty() {
             retire_release(0, buffers);
         }
@@ -8930,7 +9109,7 @@ impl Host {
     /// copies every upload in event order, and takes it back.
     fn object_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("object_send");
-        let uploads = crate::texevents::take_objects();
+        let uploads = crate::texevents::take_objects(number);
         if uploads.is_empty() {
             return;
         }
@@ -8988,12 +9167,12 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        // (`uploads` drops `u.buffer` and `u.host` in one batched release.)
-        let bytes: usize = uploads
-            .iter()
-            .filter(|u| std::sync::Arc::strong_count(&u.host) == 1)
-            .fold(0usize, |acc, u| acc.saturating_add(usize::try_from(u.host.bytes()).unwrap_or(usize::MAX)));
-        retire_release(bytes, uploads);
+        for u in uploads {
+            if u.arena.is_none() {
+                retire(u.buffer);
+            }
+            retire(u.host);
+        }
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal
@@ -11372,7 +11551,7 @@ impl Host {
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
         } else {
-            if crate::shadow::owned_sends_waiting() {
+            if crate::shadow::owned_sends_waiting() || crate::ownedslab::has_zeros() {
                 self.small_send(this_submission);
             }
             // The fed heap's copies (`crate::heapfeed`), whichever threads
@@ -11962,6 +12141,70 @@ impl Host {
     }
 }
 
+/// Harvests the 10 telemetry `u32` words from a list's mapped `budget` buffer
+/// and zeros any non-zero words before returning it to [`SPARE_BUDGET`].
+///
+/// # Safety
+/// `data` must point to at least 40 bytes (10 `u32`s) of mapped memory that no
+/// in-flight GPU work is reading or writing.
+unsafe fn harvest_and_zero_budget(data: usize) {
+    let words = data as *mut u32;
+    let mut raw = [0u32; 10];
+    let mut any_nonzero = false;
+    for (k, slot) in raw.iter_mut().enumerate() {
+        // SAFETY: caller guarantees `words` has 10 valid `u32` words.
+        let v = unsafe { words.add(k).read_volatile() };
+        *slot = v;
+        any_nonzero |= v != 0;
+    }
+    if !any_nonzero {
+        return;
+    }
+    let spent = u64::from(raw[0]);
+    let largest = u64::from(raw[1]);
+    let all = u64::from(raw[2]);
+    if largest != 0 {
+        MESH_GROUPS[0].fetch_max(largest, Ordering::Relaxed);
+    }
+    if all != 0 {
+        MESH_GROUPS[1].fetch_add(all, Ordering::Relaxed);
+    }
+    if spent != 0 {
+        BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
+        if spent >= 1 << 27 {
+            BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    for (k, note) in CLAMP_NOTES.iter().enumerate() {
+        let v = u64::from(raw[5 + k]);
+        if v != 0 {
+            note.fetch_add(v, Ordering::Relaxed);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let asked = &crate::indirect::EXEMPT_ASKED;
+        let w7 = u64::from(raw[7]);
+        let w8 = u64::from(raw[8]);
+        let w9 = u64::from(raw[9]);
+        if w7 != 0 {
+            asked[0].fetch_add(w7, Ordering::Relaxed);
+        }
+        if w8 != 0 {
+            asked[1].fetch_max(w8, Ordering::Relaxed);
+        }
+        if w9 != 0 {
+            asked[2].fetch_max(w9, Ordering::Relaxed);
+        }
+    }
+    for (k, &v) in raw.iter().enumerate() {
+        if v != 0 {
+            // SAFETY: caller guarantees `words` has 10 valid `u32` words.
+            unsafe { words.add(k).write_volatile(0) };
+        }
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -12163,24 +12406,47 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+        let now = now_ms();
+        if let Some(pair) = self.budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // SAFETY: every submission of the list has finished; `mapped.1`
+            // points to a 256-byte mapped shared buffer.
+            unsafe { harvest_and_zero_budget(pair.mapped.1) };
+            let bytes = budget_pair_bytes(&pair);
+            let excess = SPARE_BUDGET
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(pair, bytes, SPARE_BUDGET_MOST, now);
+            drop(excess);
         }
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some((buffer, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Every submission of the list has run: the buffer is free and
+            // back in COMMON.
+            let excess = SPARE_CARD_CONSTANTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(buffer, 1 << 20, SPARE_CARD_CONSTANTS_MOST, now);
+            drop(excess);
+        }
+        if let Some((buffer, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let excess = SPARE_INDIRECT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(buffer, cap, SPARE_INDIRECT_MOST, now);
+            drop(excess);
+        }
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -12804,8 +13070,15 @@ impl HostList {
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
+            let buffer = SPARE_CARD_CONSTANTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(SIZE)
+                .or_else(|| {
+                    let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
+                    name(&buffer, || "list constants on the card".into());
+                    Some(buffer)
+                })?;
             *c = Some((buffer, 0, false));
         }
         let (buffer, used, readable) = c.as_mut()?;
@@ -13157,61 +13430,52 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
-    /// The host address of the list's indirect-work budget, zeroed at each
-    /// submission of the list from the first use after a reset on.
+    /// The host address of the list's indirect-work budget, returned pre-zeroed
+    /// from [`SPARE_BUDGET`] (or newly created) and harvested/zeroed back into
+    /// [`SPARE_BUDGET`] in [`HostList::clear`].
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let (gpu, card) = {
+            let mut slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                drop(slot);
+                let pair = if let Some(mut p) = SPARE_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).take_any() {
+                    if p.card.is_none() {
+                        p.card = self.make_card_budget();
+                    }
+                    p
+                } else {
+                    let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
+                    let card = self.make_card_budget();
+                    BudgetBuffers { mapped: (b, d as usize), card }
+                };
+                slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(pair);
+                } else {
+                    let bytes = budget_pair_bytes(&pair);
+                    let excess = SPARE_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).give(
+                        pair,
+                        bytes,
+                        SPARE_BUDGET_MOST,
+                        now_ms(),
+                    );
+                    drop(excess);
+                }
+            }
+            let pair = slot.as_ref()?;
+            // SAFETY: live buffer.
+            let gpu = unsafe { pair.card.as_ref().unwrap_or(&pair.mapped.0).GetGPUVirtualAddress() };
+            (gpu, pair.card.clone())
+        };
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
-            // SAFETY: the list's own mapped words, written before it runs.
-            // The words after the budget hold what the clamp noted about the
-            // list's last run (mesh dispatches: the largest group count
-            // asked for, the groups asked in all; with the card's copy, as
-            // the list's end copied them here): taken, then zeroed.
-            deferred.copies.push(Step::Host(Box::new(move || unsafe {
-                let words = at as *mut u32;
-                let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
-                MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
-                MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                // Word 0: the budget the last run spent (with the card's
-                // copy, as the list's end copied it here).
-                let spent = u64::from(words.read_volatile());
-                BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
-                if spent >= 1 << 27 {
-                    BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
-                }
-                for (k, note) in CLAMP_NOTES.iter().enumerate() {
-                    note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
-                }
-                // Words 7 and 8: the check of records executed as made
-                // (`crate::indirect::record_check`).
-                #[cfg(feature = "diagnostics")]
-                {
-                    let asked = &crate::indirect::EXEMPT_ASKED;
-                    asked[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
-                    asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
-                    asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
-                }
-                for k in 0..10 {
-                    words.add(k).write_volatile(0);
-                }
-            })));
             drop(deferred);
             if let Some(card) = card {
-                self.zero_card_budget(card);
+                self.zero_card_budget(&card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(gpu)
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -13257,16 +13521,19 @@ impl HostList {
 
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
-    /// (read at the next submission), and it goes back to common.
+    /// (read at the next clear), and it goes back to common.
     fn card_budget_out(&self) {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let guard = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pair) = guard.as_ref() else {
             return;
         };
+        let Some(card) = &pair.card else {
+            return;
+        };
+        let mapped = &pair.mapped.0;
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -13286,37 +13553,48 @@ impl HostList {
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
-    /// clamped indirect arguments, reused across executions and resets of the
-    /// list. Smaller buffers replaced mid-list stay alive until
+    /// clamped indirect arguments, reused via [`SPARE_INDIRECT`] across lists
+    /// and resets. Smaller buffers replaced mid-list stay alive until
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
-        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
-            && *cap >= needed
+        let prev = {
+            let slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((buffer, cap)) = &*slot
+                && *cap >= needed
+            {
+                return Some(buffer.clone());
+            }
+            slot.as_ref().map_or(0, |(_, cap)| *cap)
+        };
+        let alloc = indirect_bucket(prev.saturating_mul(2).max(needed));
+        let (buffer, cap) = if let Some(hit) = SPARE_INDIRECT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_bucket(needed, alloc)
         {
-            return Some(buffer.clone());
-        }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
-        let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
-        drop(slot);
+            hit
+        } else {
+            // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
+            // of it before the execution it is for fetches there.
+            let host = host()?;
+            let buffer = crate::heaps::buffer(
+                &host.device,
+                crate::heaps::Kind::Card,
+                Pool::Bind,
+                alloc,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+            .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+            name(&buffer, || format!("indirect arguments {alloc:#x}"));
+            (buffer, alloc)
+        };
+        let old = self
+            .indirect_args
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((buffer.clone(), cap));
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
         }
@@ -19585,8 +19863,7 @@ pub(crate) mod pix_test_support {
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
-            budget: OnceLock::new(),
-            card_budget: OnceLock::new(),
+            budget: Mutex::default(),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
@@ -19821,5 +20098,123 @@ mod present_pacer_tests {
         let mut flights = VecDeque::from([10, 20]);
         assert_eq!(pop_excess_present_flight(&mut flights, 12, 2), None);
         assert_eq!(flights.len(), 1);
+    }
+
+    #[test]
+    fn spare_pool_enforces_bound_bucket_matching_and_idle_trim() {
+        let mut spare = Spare::<u32>::new();
+        assert!(spare.give(1, 64 << 10, 128 << 10, 1_000).is_none());
+        assert!(spare.give(2, 64 << 10, 128 << 10, 2_000).is_none());
+        assert_eq!(spare.give(3, 64 << 10, 128 << 10, 3_000), Some(3));
+        assert_eq!(spare.bytes, 128 << 10);
+
+        assert_eq!(spare.take(64 << 10), Some(2));
+        assert!(spare.give(4, 128 << 10, 256 << 10, 5_000).is_none());
+        assert_eq!(spare.take_bucket(64 << 10, 64 << 10), Some((1, 64 << 10)));
+        assert_eq!(spare.take_bucket(64 << 10, 64 << 10), Some((4, 128 << 10)));
+        assert_eq!(spare.bytes, 0);
+
+        assert!(spare.give(10, 1 << 20, 4 << 20, 1_000).is_none());
+        assert!(spare.give(20, 1 << 20, 4 << 20, 15_000).is_none());
+        let trimmed = spare.trim_idle(16_000, 10_000);
+        assert_eq!(trimmed, vec![10]);
+        assert_eq!(spare.bytes, 1 << 20);
+        assert_eq!(spare.take_any(), Some(20));
+    }
+
+    #[test]
+    fn host_list_clear_reuses_small_containers_and_shrinks_oversized_ones() {
+        let (host_list, _log) = mock_host_list();
+
+        let over_entries = (KEEP_BYTES / std::mem::size_of::<(usize, usize, usize)>()) + 64;
+        host_list
+            .card_reads
+            .lock()
+            .unwrap()
+            .extend((0..over_entries).map(|i| (i, i, i + 1)));
+        assert!(
+            host_list.card_reads.lock().unwrap().capacity()
+                * std::mem::size_of::<(usize, usize, usize)>()
+                > KEEP_BYTES
+        );
+
+        let over_notes = (KEEP_BYTES / std::mem::size_of::<Note>()) + 64;
+        host_list
+            .notes
+            .lock()
+            .unwrap()
+            .extend((0..over_notes).map(|i| (format!("draw_{i}"), None)));
+        assert!(
+            host_list.notes.lock().unwrap().capacity() * std::mem::size_of::<Note>() > KEEP_BYTES
+        );
+
+        let away_cap = {
+            let mut away = host_list.away.lock().unwrap();
+            away.reserve(8);
+            away.capacity()
+        };
+        host_list.pipelines.lock().unwrap().insert("pso_a".into());
+
+        host_list.clear();
+
+        assert_eq!(host_list.card_reads.lock().unwrap().capacity(), 0);
+        assert_eq!(host_list.notes.lock().unwrap().capacity(), 0);
+        assert_eq!(host_list.away.lock().unwrap().capacity(), away_cap);
+        assert!(host_list.pipelines.lock().unwrap().is_empty());
+
+        host_list.card_reads.lock().unwrap().reserve(16);
+        let retained_cap = host_list.card_reads.lock().unwrap().capacity();
+        host_list.card_reads.lock().unwrap().push((1, 2, 3));
+        host_list.clear();
+        assert_eq!(host_list.card_reads.lock().unwrap().capacity(), retained_cap);
+
+        // Verify FastMap/BTreeSet `Reuse` threshold behavior directly as well.
+        let mut small_map: FastMap<usize, u64> = FastMap::default();
+        small_map.reserve(16);
+        let small_map_cap = small_map.capacity();
+        small_map.insert(1, 2);
+        small_map.reuse();
+        assert!(small_map.is_empty());
+        assert_eq!(small_map.capacity(), small_map_cap);
+
+        let mut huge_map: FastMap<usize, [u64; 4]> = FastMap::default();
+        let over_map = (KEEP_BYTES / std::mem::size_of::<(usize, [u64; 4])>()) + 64;
+        for i in 0..over_map {
+            huge_map.insert(i, [i as u64; 4]);
+        }
+        assert!(huge_map.capacity() * std::mem::size_of::<(usize, [u64; 4])>() > KEEP_BYTES);
+        huge_map.reuse();
+        assert_eq!(huge_map.capacity(), 0);
+    }
+
+    #[test]
+    fn harvest_and_zero_budget_collects_telemetry_and_clears_words() {
+        let mut words = [0u32; 10];
+        words[0] = 42;
+        words[1] = 17;
+        words[2] = 99;
+        words[5] = 3;
+        words[6] = 4;
+        words[7] = 5;
+        words[8] = 6;
+        words[9] = 7;
+
+        let prev_mesh_all = MESH_GROUPS[1].load(Ordering::Relaxed);
+        let prev_note0 = CLAMP_NOTES[0].load(Ordering::Relaxed);
+        let prev_note1 = CLAMP_NOTES[1].load(Ordering::Relaxed);
+
+        // SAFETY: `words` is valid for 10 `u32` words.
+        unsafe { harvest_and_zero_budget(words.as_mut_ptr() as usize) };
+
+        assert_eq!(words, [0u32; 10]);
+        assert!(MESH_GROUPS[0].load(Ordering::Relaxed) >= 17);
+        assert!(MESH_GROUPS[1].load(Ordering::Relaxed) >= prev_mesh_all + 99);
+        assert!(BUDGET_SPENT[0].load(Ordering::Relaxed) >= 42);
+        assert!(CLAMP_NOTES[0].load(Ordering::Relaxed) >= prev_note0 + 3);
+        assert!(CLAMP_NOTES[1].load(Ordering::Relaxed) >= prev_note1 + 4);
+
+        // Second call on all-zero words leaves everything zero without panics.
+        unsafe { harvest_and_zero_budget(words.as_mut_ptr() as usize) };
+        assert_eq!(words, [0u32; 10]);
     }
 }

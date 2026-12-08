@@ -522,7 +522,12 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        arena: Option<usize>,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1334,7 +1339,7 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let Some((buffer, at, data, arena)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -1386,8 +1391,10 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, arena });
         d.base = data.wrapping_sub(at as usize).cast_const();
+    } else {
+        crate::texevents::cancel_upload(arena);
     }
     d
 }
@@ -2170,6 +2177,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let handle = with_mips(|m| {
         let handle = insert(m, record);
         if handle == HANDLE {
+            for op in ops {
+                if let Op::Upload { arena, .. } = op {
+                    crate::texevents::cancel_upload(arena);
+                }
+            }
             return handle;
         }
         if let (Some(shape), Some(hosted)) = (&shape, &hosted) {
