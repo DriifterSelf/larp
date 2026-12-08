@@ -2503,6 +2503,21 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// Pins a critical title thread (command-list recording, queue submission,
+/// present, or frame-event wait) to the host's fast P-cores once per thread.
+#[inline]
+pub(crate) fn pin_critical_title_thread() {
+    thread_local! {
+        static PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    PINNED.with(|pinned| {
+        if !pinned.get() {
+            pinned.set(true);
+            frame_thread();
+        }
+    });
+}
+
 /// Called first by non-blocking background threads (COM reaper, pipeline blob
 /// disk writer, progress/watchdog helpers) so hybrid CPUs can isolate them
 /// to efficiency cores.

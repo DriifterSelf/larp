@@ -392,6 +392,15 @@ fn bound_to() -> Option<usize> {
     selected().fast
 }
 
+/// Whether hybrid 3-tier placement is active (default on hybrid CPUs with both
+/// P-cores and E-cores unless `LARP_CORES=fast` explicitly forces all title
+/// threads onto P-cores).
+fn tiered_hybrid() -> bool {
+    matches!(mode(), Mode::Fast { explicit: false })
+        && selected().fast.is_some()
+        && selected().background.is_some()
+}
+
 /// The processors non-blocking background threads are isolated to on hybrid
 /// CPUs (efficiency cores), if available.
 fn bg_bound_to() -> Option<usize> {
@@ -432,14 +441,25 @@ fn chosen(explicit_fast: bool) -> Masks {
         return masks;
     }
     if let Some(bg) = masks.background {
-        tracing::info!(
-            bound = listed(wanted),
-            background = listed(bg as u64),
-            free = listed(allowed_u64),
-            "thread placement: hybrid dual-cluster active — title and frame threads bound to P-cores, \
-             bulk background workers (reaper, blob writer, dstorage store) isolated to E-cores \
-             (LARP_BG_CORES=free to disable E-core isolation)"
-        );
+        if !explicit_fast {
+            tracing::info!(
+                p_cores = listed(wanted),
+                workers = listed(allowed_u64),
+                e_cores = listed(bg as u64),
+                "thread placement: hybrid 3-tier active — critical/frame/elevated threads pinned to P-cores, \
+                 normal title workers free across all cores, bulk background/low-priority threads isolated to E-cores \
+                 (LARP_CORES=fast forces all title threads to P-cores)"
+            );
+        } else {
+            tracing::info!(
+                bound = listed(wanted),
+                background = listed(bg as u64),
+                free = listed(allowed_u64),
+                "thread placement: hybrid dual-cluster active — title and frame threads bound to P-cores, \
+                 bulk background workers (reaper, blob writer, dstorage store) isolated to E-cores \
+                 (LARP_BG_CORES=free to disable E-core isolation)"
+            );
+        }
     } else {
         tracing::info!(
             bound = listed(wanted),
@@ -575,7 +595,11 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
+    // In hybrid 3-tier mode, normal-priority title worker threads start free across
+    // all cores (P+E) so they never starve in Ready behind critical threads; any
+    // thread that elevates priority (>= ABOVE_NORMAL) or touches GPU recording/
+    // submit/present hot-paths is immediately promoted and pinned to P-cores.
+    if bound_to().is_none() || tiered_hybrid() {
         return create(attributes, stack, start, parameter, flags, id);
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
@@ -587,6 +611,31 @@ pub extern "system" fn CreateThread(
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
     thread
+}
+
+/// `THREAD_MODE_BACKGROUND_BEGIN`.
+const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+
+/// Intercepts the title's `SetThreadPriority` so that in hybrid 3-tier mode:
+/// - elevated threads (`ABOVE_NORMAL=1`, `HIGHEST=2`, `TIME_CRITICAL=15`) are
+///   immediately pinned to P-cores with High-Performance QoS (never E-cores);
+/// - low-priority threads (`BELOW_NORMAL=-1`, `LOWEST=-2`, `IDLE=-15`, or
+///   `THREAD_MODE_BACKGROUND_BEGIN`) are isolated to E-cores with EcoQoS.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let ok = set(thread, priority);
+    if ok != 0 && tiered_hybrid() {
+        if (1..=15).contains(&priority) {
+            if let Some(p_mask) = bound_to() {
+                bind_mask(thread, p_mask, Side::Title);
+            }
+        } else if priority < 0 || priority == THREAD_MODE_BACKGROUND_BEGIN {
+            if let Some(e_mask) = bg_bound_to() {
+                bind_mask(thread, e_mask, Side::Background);
+            }
+        }
+    }
+    ok
 }
 
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
@@ -730,7 +779,12 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+        ],
     }
 }
 
@@ -969,7 +1023,7 @@ mod tests {
         let efficiency = efficiency_cores_mask(&cores);
         assert_eq!(efficiency, 0);
 
-        let preferred = largest_cache_mask(&[(32, 0x0000_FFFF), (32, 0xFFFF_0000)], allowed);
+        let preferred = largest_cache_mask(&[(32, 0x0000_FFFF), (32, 0xFFFF_0000)], allowed, true);
         assert_eq!(preferred, 0x0000_FFFF);
         assert_eq!(
             select_masks(preferred, efficiency, allowed, false, false),
