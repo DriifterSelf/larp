@@ -2410,9 +2410,9 @@ pub fn on_every_report(report: fn()) {
 /// the title's threads run).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
 
-/// What each of the layer's non-blocking background threads (reaper, disk
-/// writers, watchers) calls first (`larp-hle`'s placement: binds it to
-/// lower-`EfficiencyClass` E-cores with EcoQoS on hybrid CPUs).
+/// What each of the layer's non-blocking background threads (`larp-reaper`)
+/// calls first (`larp-hle`'s placement: binds it to lower-`EfficiencyClass`
+/// E-cores on hybrid CPUs).
 static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
 
 /// Sets what each of the layer's frame threads calls first.
@@ -2436,9 +2436,8 @@ pub(crate) fn frame_thread() {
     }
 }
 
-/// Called first by non-blocking background threads (COM reaper, pipeline blob
-/// disk writer, progress/watchdog helpers) so hybrid CPUs can isolate them
-/// to efficiency cores with EcoQoS.
+/// Called first by non-blocking background threads (`larp-reaper`) so hybrid
+/// CPUs can isolate them to lower-`EfficiencyClass` efficiency cores.
 pub(crate) fn background_thread() {
     if let Some(start) = ON_BACKGROUND_THREAD.get() {
         start();

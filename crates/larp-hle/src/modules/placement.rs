@@ -15,13 +15,13 @@
 //!   frame's work beside them, and the title's masks are not passed on: the
 //!   host's scheduler spreads those threads over those cores. On hybrid CPUs
 //!   with genuine lower-`EfficiencyClass` E-cores (at least two logical
-//!   E-processors), non-blocking bulk background workers (`larp-reaper`,
-//!   `larp-pipeline-blobs`, `dstorage store`) are isolated to those E-cores
-//!   with Windows Thread Director EcoQoS unless `LARP_BG_CORES=free|0|off`
-//!   is set, while title and frame threads request High-Performance QoS.
-//!   Every other thread (pipeline workers, watchdog/progress control threads,
-//!   storage request workers, XMA, and host/driver threads) runs on all the
-//!   processors the process was started with. The process itself is not
+//!   E-processors), non-blocking background maintenance workers (`larp-reaper`,
+//!   `dstorage store`) are isolated strictly to those E-cores unless
+//!   `LARP_BG_CORES=free|0|off` is set, while title and frame threads on Windows
+//!   request High-Performance QoS (EcoQoS explicitly off). Pipeline blob writing
+//!   and compilation, watchdog/progress control threads, storage request workers,
+//!   XMA, and host/driver threads run on all the processors the process was
+//!   started with. The process itself is not
 //!   bound: a thread's mask must lie inside its process's. A new thread
 //!   starts with its process's mask, not its creator's (on Windows; Wine's
 //!   server does the same), so each thread is bound by itself, before it
@@ -261,8 +261,8 @@ fn topology_masks() -> Option<(u64, u64)> {
 const AUTO_BIND_MIN_LOGICAL_CPUS: u32 = 10;
 
 /// Minimum logical efficiency-core processors required to isolate non-blocking
-/// background threads (COM reaper, blob/dstorage writers, dstorage workers)
-/// strictly to E-cores on hybrid CPUs.
+/// background maintenance threads (`larp-reaper`, `dstorage store`) strictly
+/// to E-cores on hybrid CPUs.
 const AUTO_BG_MIN_LOGICAL_CPUS: u32 = 2;
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -313,7 +313,7 @@ fn bg_cores_free() -> bool {
 /// Selected processor masks for a CPU topology:
 /// - `fast`: preferred P-cores / L3 domain for title + frame threads
 /// - `background`: genuine lower-`EfficiencyClass` E-cores for non-blocking
-///   bulk background workers (`larp-reaper`, `larp-pipeline-blobs`, `dstorage store`);
+///   background maintenance workers (`larp-reaper`, `dstorage store`);
 ///   `None` on uniform-class CPUs even when multiple L3 domains exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Masks {
@@ -431,7 +431,7 @@ fn chosen(explicit_fast: bool) -> Masks {
             background = listed(bg as u64),
             free = listed(allowed_u64),
             "thread placement: hybrid dual-cluster active — title and frame threads bound to P-cores, \
-             bulk background workers (reaper, blob writer, dstorage store) isolated to E-cores \
+             background maintenance workers (reaper, dstorage store) isolated to E-cores \
              (LARP_BG_CORES=free to disable E-core isolation)"
         );
     } else {
@@ -458,13 +458,15 @@ enum Side {
 /// E-core threads; and binds the host refused.
 static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Sets Windows 11 Thread Director power-throttling QoS on `thread`:
-/// - `eco = false` (P-core title/frame threads): High-Performance QoS (EcoQoS explicitly off)
-///   so Windows never throttles or demotes frame-critical threads.
-/// - `eco = true` (E-core background threads): EcoQoS on so background I/O, COM reaping, and
-///   disk writes stay on efficiency cores without stealing P-core turbo headroom.
-/// Silently ignored on older Windows or Wine where `ThreadPowerThrottling` is unsupported.
-fn apply_qos(thread: *mut c_void, eco: bool) {
+/// Explicitly disables Windows 11 Thread Director power throttling (High-Performance
+/// QoS, `StateMask = 0`) on P-core title/frame threads so Windows never demotes or
+/// clock-throttles frame-critical work.
+///
+/// E-core `Side::Background` threads are NOT given EcoQoS clock throttling: their
+/// affinity mask already confines them to lower-`EfficiencyClass` E-cores without
+/// cutting execution frequency on disk/cache writes. Silently ignored on older
+/// Windows or Wine where `ThreadPowerThrottling` is unsupported.
+fn apply_high_perf_qos(thread: *mut c_void) {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::HANDLE;
@@ -476,7 +478,7 @@ fn apply_qos(thread: *mut c_void, eco: bool) {
         let state = THREAD_POWER_THROTTLING_STATE {
             Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: if eco { THREAD_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+            StateMask: 0,
         };
         let _ = SetThreadInformation(
             HANDLE(thread),
@@ -486,10 +488,10 @@ fn apply_qos(thread: *mut c_void, eco: bool) {
         );
     }
     #[cfg(not(windows))]
-    let _ = (thread, eco);
+    let _ = thread;
 }
 
-/// Binds `thread` to `mask`, applies Thread Director QoS, and records the side.
+/// Binds `thread` to `mask`, sets High-Performance QoS on foreground threads, and records the side.
 fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
@@ -501,7 +503,9 @@ fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
         }
         return;
     }
-    apply_qos(thread, matches!(side, Side::Background));
+    if !matches!(side, Side::Background) {
+        apply_high_perf_qos(thread);
+    }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
 
@@ -527,8 +531,8 @@ fn frame_thread() {
     bind(current_thread(), Side::Layer);
 }
 
-/// Isolates a non-blocking background worker thread (COM reaper, disk writers,
-/// dstorage) to the host's efficiency cores on hybrid CPUs.
+/// Isolates a non-blocking background maintenance thread (`larp-reaper`,
+/// `dstorage store`) strictly to the host's efficiency cores on hybrid CPUs.
 pub fn background_thread() {
     let Some(mask) = bg_bound_to() else { return };
     bind_mask(current_thread(), mask, Side::Background);
