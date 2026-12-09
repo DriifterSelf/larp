@@ -3343,9 +3343,14 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            container_len: 0,
+            #[cfg(feature = "diagnostics")]
+            entry_name: None,
             container: Default::default(),
+            persisted: AtomicBool::new(false),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            builder: OnceLock::new(),
         })
     }
 
