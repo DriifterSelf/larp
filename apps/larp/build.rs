@@ -12,7 +12,9 @@
 //! `shaders/replace`, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
-//! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
+//! newest of the Windows Kits, else `dxc` on the path: the file `PATH` (with
+//! `PATHEXT` on Windows) gives for it, as for a bare name in `DXC`
+//! (`build_support/dxc_path.rs`). Flags: `-O3` (dxc's
 //! default, stated); validation on, which also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
@@ -21,7 +23,9 @@
 //! outputs byte-for-byte identical).
 //!
 //! The script runs again when anything under `shaders/` changes, when the
-//! resolved dxc.exe does, and when the output folder does: a compiled file
+//! resolved dxc.exe does (with `DXC`, and `PATH` and `PATHEXT` when the
+//! compiler is found by them; one that is no file cannot be watched, and the
+//! build warns), and when the output folder does: a compiled file
 //! taken out of it (to see a fault go with a replacement) is put back by the
 //! next build. A build that wrote into that folder is therefore followed by
 //! one more run of the script, which writes nothing.
@@ -62,6 +66,8 @@ fn source_commit() {
 
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
+#[path = "build_support/dxc_path.rs"]
+mod dxc_path;
 use shader_sources::source_files;
 
 fn main() {
@@ -123,12 +129,16 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     }
 }
 
+/// The compiler: a file's path wherever one can be told, so that it is
+/// watched (`replacements`) and the file watched is the file run.
 fn dxc() -> PathBuf {
-    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+    let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
+    if let Some(named) = &named
+        && !dxc_path::is_bare(named)
+    {
         return named.into();
     }
-    #[cfg(windows)]
-    {
+    if cfg!(windows) && named.is_none() {
         let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
         let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
             .into_iter()
@@ -142,7 +152,16 @@ fn dxc() -> PathBuf {
             return newest;
         }
     }
-    "dxc".into()
+    // A bare name (`DXC=dxc`, or no `DXC` and no Windows Kits) is looked for
+    // on the path here, not left to the system when dxc is started: cargo
+    // watches files, so only a file found now can be watched, and a path
+    // that changes gives another one.
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=PATHEXT");
+    let name = named.unwrap_or_else(|| "dxc".into());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
+    dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
 }
 
 /// One file compiled; written beside the output and renamed, so a reader
@@ -198,12 +217,20 @@ fn replacements() {
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
     // The compiler is an input too: a newer dxc can emit different DXIL, and
-    // an output kept from the old one would never be rebuilt. A resolved
-    // compiler file is watched; `DXC` itself is watched above, and a bare
-    // `dxc` from PATH cannot be watched by cargo.
+    // an output kept from the old one would never be rebuilt. The compiler's
+    // file is watched (`dxc` finds the one a bare name has on the path, and
+    // watches `PATH` then); `DXC` itself is watched above. One that is no
+    // file cannot be watched: say so, since its outputs are not rebuilt when
+    // it is replaced.
     let compiler = dxc();
     if compiler.is_file() {
         println!("cargo:rerun-if-changed={}", compiler.display());
+    } else {
+        println!(
+            "cargo:warning=dxc ({}) is not a file found by DXC, the Windows Kits or PATH: the compiler is not \
+             cache-tracked, so replacing it does not rebuild target/shader-replace; name its file in DXC",
+            compiler.display()
+        );
     }
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(

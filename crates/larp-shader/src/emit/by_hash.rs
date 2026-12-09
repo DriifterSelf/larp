@@ -820,7 +820,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 4);
+        assert_eq!(aux.len(), 5);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1150,5 +1150,34 @@ mod tests {
             }
         }
         rows.clear();
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
+    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
+    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
+    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
+    /// program.
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    #[test]
+    fn every_shadow_program_is_stripped_gone() {
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
+        }
     }
 }
