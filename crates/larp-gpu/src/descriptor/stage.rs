@@ -2888,4 +2888,127 @@ mod tests {
         r.carried[2] = 1;
         assert!(matches!(decode_carried(&r), DecodedCarried::None));
     }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_stage_incremental_sweep() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
+            samples.sort_unstable();
+            let pick = |pct: usize| -> f64 {
+                let idx = (samples.len() - 1) * pct / 100;
+                samples[idx] as f64 / 1000.0
+            };
+            (pick(50), pick(95), pick(99))
+        }
+
+        const ALLOC_PAGES: usize = 32;
+        const EXPIRED_PER_PAGE: usize = 8;
+        const ROUNDS: usize = 128;
+
+        // Baseline: full-table sweep + per-entry Order::retire_batch + unconditional ranged.lock().
+        let old_table = Table([const { OnceLock::new() }; PAGES]);
+        let old_ranged = Mutex::new(None);
+        for p in 0..ALLOC_PAGES {
+            init_page(&old_table, p);
+        }
+        let old_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new(), ready: Vec::new() });
+        let mut old_samples = Vec::with_capacity(ROUNDS);
+        let mut old_allocs = 0usize;
+        let mut old_bytes = 0usize;
+        let mut old_max_pages = 0usize;
+        let mut old_max_retired = 0usize;
+
+        for round in 0..ROUNDS {
+            for p in 0..ALLOC_PAGES {
+                for j in 0..EXPIRED_PER_PAGE {
+                    let idx = (p * PAGE + j) as u32;
+                    put_entry(&old_table, &old_ranged, idx, 10, (round as u64) + 1, None);
+                }
+            }
+            let t0 = Instant::now();
+            let mut swept_pages = 0usize;
+            let mut retired_n = 0usize;
+            for (p, page) in old_table.0.iter().enumerate() {
+                let Some(page) = page.get() else { continue };
+                swept_pages += 1;
+                for (n, e) in page.iter().enumerate() {
+                    let used = e.used.load(Relaxed);
+                    if used == 0 {
+                        continue;
+                    }
+                    let key = e.key.load(Acquire);
+                    if key != 0 && (used + IDLE_FRAMES >= 100 || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+                        continue;
+                    }
+                    let Ok(mut held) = e.kept.try_lock() else { continue };
+                    if e.key.load(Acquire) != 0 {
+                        continue;
+                    }
+                    e.used.store(0, Relaxed);
+                    e.view.store(std::ptr::null_mut(), Release);
+                    if let Some(kept) = held.take() {
+                        let ready = old_order.lock().unwrap().retire_batch(std::iter::once(Ended::Kept(kept)));
+                        old_allocs += 1;
+                        old_bytes += ready.capacity() * std::mem::size_of::<Ended>();
+                        retired_n += 1;
+                        black_box(ready);
+                    }
+                    if let Some(ranged) = old_ranged.lock().unwrap().as_mut() {
+                        ranged.remove((p * PAGE + n) as u32);
+                    }
+                }
+            }
+            old_max_pages = old_max_pages.max(swept_pages);
+            old_max_retired = old_max_retired.max(retired_n);
+            old_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+
+        // Patched: quarter-page incremental sweep + batched Order::retire_batch.
+        let new_table = Table([const { OnceLock::new() }; PAGES]);
+        let new_ranged = Mutex::new(None);
+        for p in 0..ALLOC_PAGES {
+            init_page(&new_table, p);
+        }
+        let cursor = AtomicUsize::new(0);
+        let new_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new(), ready: Vec::new() });
+        let mut new_samples = Vec::with_capacity(ROUNDS);
+        let mut new_allocs = 0usize;
+        let mut new_bytes = 0usize;
+        let mut new_max_pages = 0usize;
+        let mut new_max_retired = 0usize;
+        let mut retired = Vec::with_capacity(ALLOC_PAGES * EXPIRED_PER_PAGE);
+
+        for round in 0..ROUNDS {
+            for p in 0..ALLOC_PAGES {
+                for j in 0..EXPIRED_PER_PAGE {
+                    let idx = (p * PAGE + j) as u32;
+                    put_entry(&new_table, &new_ranged, idx, 10, (round as u64) + 1, None);
+                }
+            }
+            let t0 = Instant::now();
+            retired.clear();
+            let swept_pages = sweep_table_incremental(&new_table, &new_ranged, N::LetGo, &cursor, 100, &mut retired);
+            let retired_n = retired.len();
+            if !retired.is_empty() {
+                let ready = new_order.lock().unwrap().retire_batch(retired.drain(..));
+                new_allocs += 1;
+                new_bytes += ready.capacity() * std::mem::size_of::<Ended>();
+                black_box(ready);
+            }
+            new_max_pages = new_max_pages.max(swept_pages);
+            new_max_retired = new_max_retired.max(retired_n);
+            new_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+
+        let (op50, op95, op99) = percentiles_us(&mut old_samples);
+        let (np50, np95, np99) = percentiles_us(&mut new_samples);
+        println!(
+            "synthetic_ab_stage_sweep ({ROUNDS} rounds, {ALLOC_PAGES} alloc pages x {EXPIRED_PER_PAGE} expired): \
+             old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
+             new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
+        );
+    }
 }

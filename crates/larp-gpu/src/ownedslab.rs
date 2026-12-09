@@ -346,6 +346,9 @@ static SLABS: Mutex<SlabsState<ID3D12Heap>> = Mutex::new(SlabsState::new(&COUNTS
 /// the GPU before use, and its [`Placed`] guard; `None` for a copy to commit
 /// on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, bool, Placed)> {
+    if !on() {
+        return None;
+    }
     let allow_reuse = zero_source().is_some();
     place_in(&SLABS, SinkRef::Static(&SLABS), size, allow_reuse, make)
 }
@@ -479,6 +482,19 @@ pub(crate) fn take_zeros() -> Option<(&'static ID3D12Resource, Vec<(ID3D12Resour
         return None;
     }
     Some((zero_source()?, items))
+}
+
+/// `LARP_OWNED_SLAB=0` (or `off`/`false`/`no`): every such copy committed
+/// on its own, as before (rdna2-hybrid valve for A/B; read once).
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_OWNED_SLAB").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "owned copies: small ones placed in shared heaps (LARP_OWNED_SLAB)");
+        on
+    })
 }
 
 fn make() -> Option<ID3D12Heap> {

@@ -2149,37 +2149,6 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
-/// Maximum concurrent workers temporarily raised to `THREAD_PRIORITY_NORMAL`
-/// while building draw-requested (`asked != u64::MAX`) pipelines during play.
-/// Capping at 4 avoids `BELOW_NORMAL` priority inversion against DirectStorage
-/// and background threads on critical-path PSOs while leaving remaining workers
-/// at `BELOW_NORMAL` so large bursts cannot starve recording threads.
-const MAX_BOOSTED_REQUESTED: usize = 4;
-static BOOSTED_REQUESTED: AtomicUsize = AtomicUsize::new(0);
-
-/// RAII lease for one `THREAD_PRIORITY_NORMAL` worker slot; releases on drop
-/// even if `Pending::make` unwinds.
-struct BoostGuard<'a> {
-    counter: &'a AtomicUsize,
-}
-
-impl<'a> BoostGuard<'a> {
-    fn try_acquire(counter: &'a AtomicUsize, cap: usize) -> Option<Self> {
-        counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < cap).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self { counter })
-    }
-}
-
-impl Drop for BoostGuard<'_> {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Release);
-    }
-}
-
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -3739,29 +3708,6 @@ mod tests {
             ran += 1;
         });
         assert_eq!(ran, 2);
-    }
-
-    #[test]
-    fn boost_guard_enforces_cap_and_releases_on_drop() {
-        let counter = AtomicUsize::new(0);
-        let mut guards = Vec::new();
-        for i in 0..MAX_BOOSTED_REQUESTED {
-            let g = BoostGuard::try_acquire(&counter, MAX_BOOSTED_REQUESTED);
-            assert!(g.is_some(), "slot {i} should succeed");
-            guards.push(g.unwrap());
-        }
-        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_REQUESTED);
-        assert!(BoostGuard::try_acquire(&counter, MAX_BOOSTED_REQUESTED).is_none());
-
-        drop(guards.pop());
-        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_REQUESTED - 1);
-        let reacquired = BoostGuard::try_acquire(&counter, MAX_BOOSTED_REQUESTED);
-        assert!(reacquired.is_some());
-        assert_eq!(counter.load(Ordering::Acquire), MAX_BOOSTED_REQUESTED);
-
-        drop(reacquired);
-        drop(guards);
-        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 
     #[test]

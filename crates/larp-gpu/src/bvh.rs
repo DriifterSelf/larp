@@ -49,7 +49,7 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
+/// The end is taken from the block records (all of them read); 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
@@ -348,6 +348,7 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
 }
+
 #[cfg(test)]
 mod tests {
     use super::packed_indices_len;
