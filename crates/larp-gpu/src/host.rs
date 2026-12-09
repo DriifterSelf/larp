@@ -11905,6 +11905,14 @@ impl Host {
     }
 }
 
+fn keep_ids_pair<S: std::hash::BuildHasher>(
+    kept_ids: &mut std::collections::HashSet<usize, S>,
+    first: usize,
+    second: usize,
+) -> (bool, bool) {
+    (kept_ids.insert(first), kept_ids.insert(second))
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -13368,6 +13376,24 @@ impl HostList {
         // every change of pipeline, and one hold keeps them.
         if deferred.kept_ids.insert(object.as_raw() as usize)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+    }
+
+    /// Keeps two objects (e.g. a pipeline and its root signature) alive until
+    /// the list is reset under a single lock acquisition.
+    pub(crate) fn keep_pair(&self, first: &impl Interface, second: &impl Interface) {
+        let mut deferred = self.deferred();
+        let (add_first, add_second) =
+            keep_ids_pair(&mut deferred.kept_ids, first.as_raw() as usize, second.as_raw() as usize);
+        if add_first
+            && let Ok(object) = first.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        if add_second
+            && let Ok(object) = second.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
@@ -19624,6 +19650,16 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+
+    #[test]
+    fn keep_ids_pair_inserts_and_deduplicates_both_objects() {
+        let mut kept_ids = std::collections::HashSet::new();
+        assert_eq!(super::keep_ids_pair(&mut kept_ids, 0x1000, 0x2000), (true, true));
+        assert_eq!(super::keep_ids_pair(&mut kept_ids, 0x1000, 0x2000), (false, false));
+        assert_eq!(super::keep_ids_pair(&mut kept_ids, 0x1000, 0x3000), (false, true));
+        assert_eq!(super::keep_ids_pair(&mut kept_ids, 0x4000, 0x4000), (true, false));
+        assert_eq!(kept_ids.len(), 4);
     }
 }
 
