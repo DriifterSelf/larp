@@ -126,6 +126,7 @@ impl<T> KeptSlots<T> {
         self.with_slot(index, |slot| slot.is_some()).unwrap_or(false)
     }
 
+    #[cfg(test)]
     fn replace(&self, index: usize, value: Option<T>) -> Option<T> {
         self.with_slot(index, |slot| std::mem::replace(slot, value)).flatten()
     }
@@ -149,18 +150,6 @@ impl KeptSlots<ID3D12Resource> {
             slot.as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         })
         .unwrap_or(false)
-    }
-
-    fn replace_if_different_raw(&self, index: usize, resource: &ID3D12Resource) -> Option<ID3D12Resource> {
-        use windows::core::Interface;
-        self.with_slot(index, |slot| {
-            if slot.as_ref().is_some_and(|kept| kept.as_raw() == resource.as_raw()) {
-                None
-            } else {
-                slot.replace(resource.clone())
-            }
-        })
-        .flatten()
     }
 
     #[cfg(feature = "diagnostics")]
@@ -204,10 +193,11 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: KeptSlots<ID3D12Resource>,
-    /// Set once any dynamic slot (`index >= dynamic_base`) stores a resource in
-    /// `kept`, allowing `HostHeap::release()` to skip `kept.take()` when dynamic
-    /// slots never hold kept resources.
-    dynamic_kept: std::sync::atomic::AtomicBool,
+    /// Live count of dynamic slots (`index >= dynamic_base`) currently holding
+    /// `Some(resource)` in `kept`, allowing `HostHeap::release()` to skip
+    /// scanning `kept` whenever the count is `0` and automatically re-engage
+    /// once drained.
+    dynamic_kept: std::sync::atomic::AtomicUsize,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -666,7 +656,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: KeptSlots::new(slots_end as usize),
-            dynamic_kept: std::sync::atomic::AtomicBool::new(false),
+            dynamic_kept: std::sync::atomic::AtomicUsize::new(0),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1547,12 +1537,13 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let kept = self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire).then_some(&self.kept);
+        let kept = (self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) != 0).then_some(&self.kept);
         let old = give_back(&self.next, kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
         if !old.is_empty() {
+            self.dynamic_kept.fetch_sub(old.len(), std::sync::atomic::Ordering::AcqRel);
             crate::host::retire_release(0, old);
         }
     }
@@ -1637,10 +1628,24 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        if resource.is_some() && index >= self.dynamic_base {
-            self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
-        }
-        if let Some(old) = self.kept.replace(index as usize, resource) {
+        let is_dynamic = index >= self.dynamic_base;
+        let old = self
+            .kept
+            .with_slot(index as usize, |slot| {
+                let was_some = slot.is_some();
+                let now_some = resource.is_some();
+                let old = std::mem::replace(slot, resource);
+                if is_dynamic {
+                    if !was_some && now_some {
+                        self.dynamic_kept.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    } else if was_some && !now_some {
+                        self.dynamic_kept.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
+                old
+            })
+            .flatten();
+        if let Some(old) = old {
             // A running submission may still read the old resource through
             // this slot.
             crate::host::retire_release(0, old);
@@ -1653,12 +1658,25 @@ impl HostHeap {
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
+        use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        if index >= self.dynamic_base {
-            self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
-        }
-        if let Some(old) = self.kept.replace_if_different_raw(index as usize, resource) {
+        let is_dynamic = index >= self.dynamic_base;
+        let old = self
+            .kept
+            .with_slot(index as usize, |slot| {
+                if slot.as_ref().is_some_and(|kept| kept.as_raw() == resource.as_raw()) {
+                    return None;
+                }
+                let was_some = slot.is_some();
+                let old = slot.replace(resource.clone());
+                if is_dynamic && !was_some {
+                    self.dynamic_kept.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                old
+            })
+            .flatten();
+        if let Some(old) = old {
             // As in `keep`.
             crate::host::retire_release(0, old);
         }

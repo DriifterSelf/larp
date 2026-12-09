@@ -417,6 +417,18 @@ pub fn physical_fast_cores() -> Option<usize> {
     (count > 0).then_some(count)
 }
 
+/// Why [`chosen`] leaves every thread unbound when the preferred subset `wanted`
+/// cannot partition `allowed`; `None` when `wanted` is a proper non-empty subset.
+fn unbound_reason(wanted: u64, allowed: u64) -> Option<&'static str> {
+    if wanted == 0 {
+        Some("thread placement: none of the host's preferred cores are in the process's processors; nothing is bound")
+    } else if wanted == allowed {
+        Some("thread placement: the host's cores are all alike to the process; nothing is bound")
+    } else {
+        None
+    }
+}
+
 fn chosen(explicit_fast: bool) -> Masks {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
@@ -431,11 +443,8 @@ fn chosen(explicit_fast: bool) -> Masks {
     };
     let allowed_u64 = allowed as u64;
     let wanted = better & allowed_u64;
-    if wanted == 0 || wanted == allowed_u64 {
-        tracing::info!(
-            processors = listed(allowed_u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
-        );
+    if let Some(reason) = unbound_reason(wanted, allowed_u64) {
+        tracing::info!(processors = listed(allowed_u64), "{reason}");
         return Masks { fast: None, background: None };
     }
     let masks = select_masks(better, efficiency, allowed_u64, explicit_fast, bg_cores_free());
@@ -494,13 +503,15 @@ enum Side {
 /// E-core threads; and binds the host refused.
 static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Sets Windows 11 Thread Director power-throttling QoS on `thread`:
-/// - `eco = false` (P-core title/frame threads): High-Performance QoS (EcoQoS explicitly off)
-///   so Windows never throttles or demotes frame-critical threads.
-/// - `eco = true` (E-core background threads): EcoQoS on so background I/O, COM reaping, and
-///   disk writes stay on efficiency cores without stealing P-core turbo headroom.
-/// Silently ignored on older Windows or Wine where `ThreadPowerThrottling` is unsupported.
-fn apply_qos(thread: *mut c_void, eco: bool) {
+/// Explicitly disables Windows 11 Thread Director power throttling (High-Performance
+/// QoS, `StateMask = 0`) on P-core title/frame threads so Windows never demotes or
+/// clock-throttles frame-critical work.
+///
+/// E-core `Side::Background` threads are NOT given EcoQoS clock throttling: their
+/// affinity mask already confines them to lower-`EfficiencyClass` E-cores without
+/// cutting execution frequency on disk/cache writes. Silently ignored on older
+/// Windows or Wine where `ThreadPowerThrottling` is unsupported.
+fn apply_high_perf_qos(thread: *mut c_void) {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::HANDLE;
@@ -512,7 +523,7 @@ fn apply_qos(thread: *mut c_void, eco: bool) {
         let state = THREAD_POWER_THROTTLING_STATE {
             Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: if eco { THREAD_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+            StateMask: 0,
         };
         let _ = SetThreadInformation(
             HANDLE(thread),
@@ -522,10 +533,10 @@ fn apply_qos(thread: *mut c_void, eco: bool) {
         );
     }
     #[cfg(not(windows))]
-    let _ = (thread, eco);
+    let _ = thread;
 }
 
-/// Binds `thread` to `mask`, applies Thread Director QoS, and records the side.
+/// Binds `thread` to `mask`, sets High-Performance QoS on foreground threads, and records the side.
 fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
@@ -537,7 +548,9 @@ fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
         }
         return;
     }
-    apply_qos(thread, matches!(side, Side::Background));
+    if !matches!(side, Side::Background) {
+        apply_high_perf_qos(thread);
+    }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
 
@@ -802,7 +815,7 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::{
         CONSOLE_PROCESSORS, Masks, Mode, efficiency_cores_mask, largest_cache_mask, parse_mode,
-        select_masks,
+        select_masks, unbound_reason,
     };
     use std::ffi::OsStr;
 
@@ -1039,5 +1052,19 @@ mod tests {
             select_masks(preferred, efficiency, allowed, false, false),
             Masks { fast: Some(0x0000_FFFF), background: None }
         );
+    }
+
+    #[test]
+    fn unbound_reason_distinguishes_no_preferred_cores_from_all_alike() {
+        let preferred_p = 0x0000_FFFFu64;
+        let e_only = unbound_reason(preferred_p & 0xFFFF_0000, 0xFFFF_0000)
+            .expect("E-only mask stays unbound");
+        assert!(e_only.contains("none of the host's preferred cores"), "{e_only}");
+
+        let p_only = unbound_reason(preferred_p & 0x0000_FFFF, 0x0000_FFFF)
+            .expect("P-only mask stays unbound");
+        assert!(p_only.contains("all alike"), "{p_only}");
+
+        assert_eq!(unbound_reason(preferred_p & 0xFFFF_FFFF, 0xFFFF_FFFF), None);
     }
 }
