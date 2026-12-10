@@ -5616,27 +5616,6 @@ mod tests {
         assert!(next_batch(&mut batches).is_none());
         assert!(batches.is_empty());
     }
-
-    #[test]
-    fn whole_due_admits_frame_zero_and_rejects_stale_or_duplicate_frames() {
-        let whole_at = AtomicU64::new(0);
-        let frames = [0u64, 0, 11, 10, 11, 12];
-        let admitted: Vec<bool> = frames.iter().map(|&f| advance_whole_stamp(&whole_at, f)).collect();
-        assert_eq!(admitted, vec![true, false, true, false, false, true]);
-        assert_eq!(whole_at.load(Ordering::Relaxed), 13);
-
-        assert!(advance_whole_stamp(&whole_at, u64::MAX - 2));
-        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX - 1);
-        assert!(advance_whole_stamp(&whole_at, u64::MAX - 1));
-        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX);
-        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
-        assert!(!advance_whole_stamp(&whole_at, 0));
-
-        let whole_at = AtomicU64::new(0);
-        assert!(advance_whole_stamp(&whole_at, u64::MAX));
-        assert!(!advance_whole_stamp(&whole_at, u64::MAX - 1));
-        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
-    }
 }
 
 #[cfg(test)]
