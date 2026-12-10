@@ -1273,12 +1273,8 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        const READ_KEEP_MAX: usize = 4 << 20;
-        let out = (f(bytes), missing);
-        if read.capacity() > READ_KEEP_MAX {
-            *read = Vec::new();
-        }
-        out
+        // Kept through a burst; [`shrink_read_scratch`] trims it once idle (PR #4258).
+        (f(bytes), missing)
     })
 }
 
@@ -5158,20 +5154,6 @@ fn record_last_set(player: usize, set: u32, frame: u64) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn with_runs_shrinks_oversized_tls_read_buffer() {
-        let (len, _) = with_runs(0, 5 << 20, &[], super::Reader::Thread, |buf| buf.len());
-        assert_eq!(len, 5 << 20);
-        READ.with(|read| assert!(read.borrow().capacity() <= (4 << 20)));
-
-        let (small_len, _) = with_runs(0, 1024, &[], super::Reader::Thread, |buf| buf.len());
-        assert_eq!(small_len, 1024);
-        READ.with(|read| {
-            let cap = read.borrow().capacity();
-            assert!((1024..=(4 << 20)).contains(&cap), "unexpected cap {cap}");
-        });
-    }
 
     #[test]
     fn filled_prunes_on_remap_and_release_when_no_live_texture_remains() {
