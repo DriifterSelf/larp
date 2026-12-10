@@ -764,14 +764,105 @@ fn null_fill_block_size(total: u32) -> u32 {
     total.min(1 << 16)
 }
 
-/// Lock-free read of the `is_buffer` atomic bitset (paired with `Release`
-/// updates under `self.buffers` in `note_buffer`).
+/// Whether title slot `index` may hold a buffer view, read without a lock
+/// from the `is_buffer` bitset (`Acquire`, paired with the `Release` updates
+/// in [`note_buffer_slot`]). A slot past the bitset is not tracked by it and
+/// answers `true`, so callers fall back to the locked set.
 #[inline]
-fn is_buffer_slot_set(bits: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+fn maybe_buffer_slot(bits: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
     let word = (index as usize) >> 6;
     let bit = 1u64 << (index & 63);
     bits.get(word)
-        .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+        .is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+}
+
+/// [`HostHeap::note_buffer`]'s change to which title slots hold buffer views
+/// (`buffers`, its bitset `is_buffer`, and `changed`): slot `index` now holds
+/// one (`buffer`) or not. With `skip_absent` (`opt_view_mirror`) a slot that
+/// holds none and did not is left without taking the lock. Returns whether
+/// `changed` got the slot.
+///
+/// Invariant, for [`buffer_slot_freed_in`]: a slot in `buffers` has its bit
+/// set at every point another thread can observe. Under the `buffers` lock,
+/// the bit is set (`Release`) before the slot goes in, and cleared after it
+/// leaves. `locked` (under the lock, before the bit) and `between` (between
+/// the bit and the set) do nothing outside the tests that force interleavings
+/// there.
+#[allow(clippy::too_many_arguments)]
+fn note_buffer_slot(
+    buffers: &Mutex<std::collections::BTreeSet<u32>>,
+    is_buffer: &[std::sync::atomic::AtomicU64],
+    changed: &Mutex<std::collections::HashSet<u32>>,
+    index: u32,
+    buffer: bool,
+    skip_absent: bool,
+    locked: impl FnOnce(),
+    between: impl FnOnce(),
+) -> bool {
+    use std::sync::atomic::Ordering::Release;
+    if skip_absent && !buffer && !maybe_buffer_slot(is_buffer, index) {
+        return false;
+    }
+    let word = is_buffer.get((index as usize) >> 6);
+    let bit = 1u64 << (index & 63);
+    let mut set = buffers.lock().unwrap_or_else(|e| e.into_inner());
+    locked();
+    let was = if buffer {
+        if let Some(w) = word {
+            w.fetch_or(bit, Release);
+        }
+        between();
+        set.insert(index);
+        true
+    } else {
+        let removed = set.remove(&index);
+        between();
+        if let Some(w) = word {
+            w.fetch_and(!bit, Release);
+        }
+        removed
+    };
+    if was {
+        changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+    }
+    was
+}
+
+/// [`HostHeap::buffer_slot_freed`]'s check: if title slot `index` holds a
+/// buffer view, `changed` gets it; returns whether it did. With `fast`
+/// (`opt_view_mirror`) the slot's bit is read first (`loaded` is told what
+/// it read; a no-op outside tests) and a clear bit takes no lock.
+///
+/// That is the locked check, linearized at the read: by
+/// [`note_buffer_slot`]'s invariant a clear bit means the slot was in
+/// `buffers` at no point the read could see. So the free is ordered before
+/// any registration whose bit it did not see. That registration puts the
+/// slot in `changed` itself, which leaves what the locked path would leave
+/// had it run first: the slot not found, then registered and changed. A set
+/// bit (or a slot past the bitset) takes the lock, waiting for a
+/// registration or removal in progress and then seeing its result. A free
+/// never takes a slot out of `buffers`, so no ordering of the two can leave
+/// a slot there that the locked path would not.
+fn buffer_slot_freed_in(
+    buffers: &Mutex<std::collections::BTreeSet<u32>>,
+    is_buffer: &[std::sync::atomic::AtomicU64],
+    changed: &Mutex<std::collections::HashSet<u32>>,
+    index: u32,
+    fast: bool,
+    loaded: impl FnOnce(bool),
+) -> bool {
+    if fast {
+        let maybe = maybe_buffer_slot(is_buffer, index);
+        loaded(maybe);
+        if !maybe {
+            return false;
+        }
+    }
+    if buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+        return true;
+    }
+    false
 }
 
 /// A plain point sampler at `at`.
@@ -1449,12 +1540,9 @@ impl HostHeap {
         if self.sampler {
             return;
         }
-        if crate::perf_flags::opt_view_mirror() && !is_buffer_slot_set(&self.is_buffer, index) {
-            return;
-        }
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        let fast = crate::perf_flags::opt_view_mirror();
+        if buffer_slot_freed_in(&self.buffers, &self.is_buffer, &self.changed, index, fast, |_| {}) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
     }
 
@@ -1499,34 +1587,16 @@ impl HostHeap {
                 unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
             }
         }
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        if opt
-            && stride.is_none()
-            && !is_buffer_slot_set(&self.is_buffer, index)
-        {
-            return;
-        }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
-            buffers.insert(index);
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
-            }
-            true
-        } else {
-            let removed = buffers.remove(&index);
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
-            }
-            removed
-        };
-        if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
-        }
+        note_buffer_slot(
+            &self.buffers,
+            &self.is_buffer,
+            &self.changed,
+            index,
+            stride.is_some(),
+            opt,
+            || {},
+            || {},
+        );
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -5465,79 +5535,6 @@ mod tests {
     }
 
     #[test]
-    fn is_buffer_slot_set_tracks_bitset_and_bounds() {
-        let bits: Vec<std::sync::atomic::AtomicU64> =
-            (0..4).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
-        assert!(!is_buffer_slot_set(&bits, 0));
-        assert!(!is_buffer_slot_set(&bits, 65));
-        assert!(!is_buffer_slot_set(&bits, 500));
-
-        bits[1].fetch_or(1u64 << 1, std::sync::atomic::Ordering::Release);
-        assert!(is_buffer_slot_set(&bits, 65));
-        assert!(!is_buffer_slot_set(&bits, 64));
-
-        bits[1].fetch_and(!(1u64 << 1), std::sync::atomic::Ordering::Release);
-        assert!(!is_buffer_slot_set(&bits, 65));
-    }
-
-    #[test]
-    #[ignore = "local CPU microbenchmark; run explicitly with --release"]
-    fn bench_buffer_slot_freed_bitset_vs_mutex() {
-        use std::sync::atomic::AtomicU64;
-        const SLOTS: usize = 65_536;
-        const OPS_PER_THREAD: usize = 200_000;
-        const THREADS: usize = 8;
-
-        let buffers = Mutex::new(std::collections::BTreeSet::<u32>::new());
-        let is_buffer: Vec<AtomicU64> = (0..SLOTS.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-        {
-            let mut guard = buffers.lock().unwrap();
-            for s in (0..SLOTS as u32).step_by(16) {
-                guard.insert(s);
-                is_buffer[(s as usize) >> 6].fetch_or(1u64 << (s & 63), std::sync::atomic::Ordering::Release);
-            }
-        }
-
-        let run_bench = |use_bitset: bool| -> std::time::Duration {
-            let barrier = std::sync::Barrier::new(THREADS);
-            let started = std::time::Instant::now();
-            std::thread::scope(|scope| {
-                for t in 0..THREADS {
-                    let b = &barrier;
-                    let bufs = &buffers;
-                    let bits = &is_buffer;
-                    scope.spawn(move || {
-                        b.wait();
-                        let mut hits = 0usize;
-                        for i in 0..OPS_PER_THREAD {
-                            // ~94% non-buffer slots (texture views freed), matching game heaps.
-                            let slot = (((i * 7 + t * 13) % (SLOTS - 1)) + 1) as u32;
-                            if use_bitset && !is_buffer_slot_set(bits, slot) {
-                                continue;
-                            }
-                            if bufs.lock().unwrap().contains(&slot) {
-                                hits += 1;
-                            }
-                        }
-                        std::hint::black_box(hits);
-                    });
-                }
-            });
-            started.elapsed()
-        };
-
-        let before = run_bench(false);
-        let after = run_bench(true);
-        println!(
-            "buffer_slot_freed 8-thread contention ({} ops): mutex_only={:.2}ms bitset_fastpath={:.2}ms ({:.1}x faster)",
-            THREADS * OPS_PER_THREAD,
-            before.as_secs_f64() * 1000.0,
-            after.as_secs_f64() * 1000.0,
-            before.as_secs_f64() / after.as_secs_f64().max(1e-9),
-        );
-    }
-
-    #[test]
     fn kept_slots_striped_concurrent_reads_writes_and_drop() {
         use std::sync::{
             Arc,
@@ -5627,6 +5624,287 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    #[test]
+    fn maybe_buffer_slot_tracks_bitset_and_sends_untracked_slots_to_the_lock() {
+        let bits: Vec<std::sync::atomic::AtomicU64> =
+            (0..4).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        assert!(!maybe_buffer_slot(&bits, 0));
+        assert!(!maybe_buffer_slot(&bits, 65));
+        // Past the bitset: not tracked, so the locked set decides.
+        assert!(maybe_buffer_slot(&bits, 500));
+
+        bits[1].fetch_or(1u64 << 1, std::sync::atomic::Ordering::Release);
+        assert!(maybe_buffer_slot(&bits, 65));
+        assert!(!maybe_buffer_slot(&bits, 64));
+
+        bits[1].fetch_and(!(1u64 << 1), std::sync::atomic::Ordering::Release);
+        assert!(!maybe_buffer_slot(&bits, 65));
+    }
+
+    /// A heap's buffer-slot bookkeeping (`buffers`, `is_buffer`, `changed`)
+    /// for `slots` title slots.
+    struct Book {
+        buffers: Mutex<std::collections::BTreeSet<u32>>,
+        bits: Vec<std::sync::atomic::AtomicU64>,
+        changed: Mutex<std::collections::HashSet<u32>>,
+    }
+
+    impl Book {
+        fn new(slots: usize) -> Self {
+            Self {
+                buffers: Mutex::default(),
+                bits: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+                changed: Mutex::default(),
+            }
+        }
+
+        fn note(&self, index: u32, buffer: bool, locked: impl FnOnce(), between: impl FnOnce()) -> bool {
+            note_buffer_slot(&self.buffers, &self.bits, &self.changed, index, buffer, true, locked, between)
+        }
+
+        fn freed(&self, index: u32, loaded: impl FnOnce(bool)) -> bool {
+            buffer_slot_freed_in(&self.buffers, &self.bits, &self.changed, index, true, loaded)
+        }
+
+        /// Slot `index`: in `buffers`, its bit, in `changed`.
+        fn state(&self, index: u32) -> (bool, bool, bool) {
+            (
+                self.buffers.lock().unwrap().contains(&index),
+                maybe_buffer_slot(&self.bits, index),
+                self.changed.lock().unwrap().contains(&index),
+            )
+        }
+    }
+
+    /// What the locked path (no bitset) leaves for `ops` run one after
+    /// another on slot 3: `Some(buffer)` a registration, `None` a free.
+    fn serial(ops: &[Option<bool>]) -> (bool, bool, bool) {
+        let book = Book::new(64);
+        for op in ops {
+            match *op {
+                Some(buffer) => {
+                    note_buffer_slot(&book.buffers, &book.bits, &book.changed, 3, buffer, false, || {}, || {});
+                }
+                None => {
+                    buffer_slot_freed_in(&book.buffers, &book.bits, &book.changed, 3, false, |_| {});
+                }
+            }
+        }
+        book.state(3)
+    }
+
+    /// A free whose bit read lands while the first registration of the slot
+    /// holds the lock and has not published the bit yet: it takes no lock,
+    /// and what is left is the locked path's "free, then registration".
+    #[test]
+    fn a_free_before_the_first_bit_publication_is_ordered_before_the_registration() {
+        use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+        let book = Book::new(64);
+        // 0: not read yet, 1: read clear, 2: read set.
+        let read = AtomicU8::new(0);
+        let mut found = None;
+        std::thread::scope(|s| {
+            book.note(
+                3,
+                true,
+                || {
+                    // Under the registration's lock, the bit not set yet; the
+                    // free must finish without waiting for the lock.
+                    let free = s.spawn(|| book.freed(3, |b| read.store(if b { 2 } else { 1 }, SeqCst)));
+                    found = Some(free.join().unwrap());
+                },
+                || {},
+            );
+        });
+        assert_eq!((read.into_inner(), found), (1, Some(false)));
+        assert_eq!(book.state(3), (true, true, true));
+        assert_eq!(book.state(3), serial(&[None, Some(true)]));
+    }
+
+    /// A free whose bit read lands between the bit's publication and the
+    /// insert: it sees the bit, waits for the lock, and finds the slot. That
+    /// is the locked path's "registration, then free".
+    #[test]
+    fn a_free_between_publication_and_insert_waits_and_finds_the_slot() {
+        use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+        let book = Book::new(64);
+        // 0: not read yet, 1: read clear, 2: read set.
+        let read = AtomicU8::new(0);
+        let found = std::thread::scope(|s| {
+            let mut free = None;
+            book.note(
+                3,
+                true,
+                || {},
+                || {
+                    free = Some(s.spawn(|| {
+                        book.freed(3, |b| read.store(if b { 2 } else { 1 }, SeqCst))
+                    }));
+                    // Hold the lock until the free has read the bit.
+                    while read.load(SeqCst) == 0 {
+                        std::hint::spin_loop();
+                    }
+                },
+            );
+            free.unwrap().join().unwrap()
+        });
+        assert_eq!(read.into_inner(), 2);
+        assert!(found, "the free waited for the registration and found the slot");
+        assert_eq!(book.state(3), (true, true, true));
+        assert_eq!(book.state(3), serial(&[Some(true), None]));
+    }
+
+    /// A free racing a removal at either point inside its lock reads the
+    /// still-set bit, waits, and finds nothing: "removal, then free".
+    #[test]
+    fn a_free_racing_a_removal_waits_and_finds_nothing() {
+        use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+        for inside_between in [false, true] {
+            let book = Book::new(64);
+            book.note(3, true, || {}, || {});
+            book.changed.lock().unwrap().clear();
+            let read = AtomicU8::new(0);
+            let found = std::thread::scope(|s| {
+                let mut free = None;
+                let mut race = || {
+                    free = Some(s.spawn(|| {
+                        book.freed(3, |b| read.store(if b { 2 } else { 1 }, SeqCst))
+                    }));
+                    while read.load(SeqCst) == 0 {
+                        std::hint::spin_loop();
+                    }
+                };
+                if inside_between {
+                    book.note(3, false, || {}, race);
+                } else {
+                    book.note(3, false, &mut race, || {});
+                }
+                free.unwrap().join().unwrap()
+            });
+            assert_eq!(read.into_inner(), 2, "between: {inside_between}");
+            assert!(!found, "between: {inside_between}");
+            assert_eq!(book.state(3), (false, false, true));
+            assert_eq!(book.state(3), serial(&[Some(true), Some(false), None]));
+        }
+    }
+
+    /// Threads registering, removing and freeing the same few slots at once:
+    /// under the lock a slot is in `buffers` exactly when its bit is set
+    /// (checked all along by another thread), and so at the end.
+    #[test]
+    fn bits_and_buffers_agree_under_concurrent_registration_and_free() {
+        const SLOTS: u32 = 130;
+        let book = Book::new(SLOTS as usize);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let checker = s.spawn(|| {
+                let mut checks = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || checks == 0 {
+                    {
+                        let set = book.buffers.lock().unwrap();
+                        for i in 0..SLOTS {
+                            assert_eq!(set.contains(&i), maybe_buffer_slot(&book.bits, i), "slot {i} under the lock");
+                        }
+                    }
+                    checks += 1;
+                    // Leave the lock to the workers between checks.
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            });
+            let workers: Vec<_> = (0..4u64)
+                .map(|t| {
+                    let book = &book;
+                    s.spawn(move || {
+                        let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ (t + 1);
+                        for _ in 0..5_000 {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            let index = (seed % u64::from(SLOTS)) as u32;
+                            match (seed >> 32) % 3 {
+                                0 => {
+                                    book.note(index, true, || {}, || {});
+                                }
+                                1 => {
+                                    book.note(index, false, || {}, || {});
+                                }
+                                _ => {
+                                    book.freed(index, |_| {});
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for w in workers {
+                w.join().unwrap();
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            checker.join().unwrap();
+        });
+        for i in 0..SLOTS {
+            let (member, bit, _) = book.state(i);
+            assert_eq!(member, bit, "slot {i} at the end");
+        }
+    }
+
+    #[test]
+    #[ignore = "local CPU microbenchmark; run explicitly with --release"]
+    fn bench_buffer_slot_freed_bitset_vs_mutex() {
+        use std::sync::atomic::AtomicU64;
+        const SLOTS: usize = 65_536;
+        const OPS_PER_THREAD: usize = 200_000;
+        const THREADS: usize = 8;
+
+        let buffers = Mutex::new(std::collections::BTreeSet::<u32>::new());
+        let is_buffer: Vec<AtomicU64> = (0..SLOTS.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        {
+            let mut guard = buffers.lock().unwrap();
+            for s in (0..SLOTS as u32).step_by(16) {
+                guard.insert(s);
+                is_buffer[(s as usize) >> 6].fetch_or(1u64 << (s & 63), std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let run_bench = |use_bitset: bool| -> std::time::Duration {
+            let barrier = std::sync::Barrier::new(THREADS);
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for t in 0..THREADS {
+                    let b = &barrier;
+                    let bufs = &buffers;
+                    let bits = &is_buffer;
+                    scope.spawn(move || {
+                        b.wait();
+                        let mut hits = 0usize;
+                        for i in 0..OPS_PER_THREAD {
+                            // ~94% non-buffer slots (texture views freed), matching game heaps.
+                            let slot = (((i * 7 + t * 13) % (SLOTS - 1)) + 1) as u32;
+                            if use_bitset && !maybe_buffer_slot(bits, slot) {
+                                continue;
+                            }
+                            if bufs.lock().unwrap().contains(&slot) {
+                                hits += 1;
+                            }
+                        }
+                        std::hint::black_box(hits);
+                    });
+                }
+            });
+            started.elapsed()
+        };
+
+        let before = run_bench(false);
+        let after = run_bench(true);
+        println!(
+            "buffer_slot_freed 8-thread contention ({} ops): mutex_only={:.2}ms bitset_fastpath={:.2}ms ({:.1}x faster)",
+            THREADS * OPS_PER_THREAD,
+            before.as_secs_f64() * 1000.0,
+            after.as_secs_f64() * 1000.0,
+            before.as_secs_f64() / after.as_secs_f64().max(1e-9),
+        );
     }
 
     #[test]
