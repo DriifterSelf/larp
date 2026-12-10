@@ -20,9 +20,27 @@
 //! memory the CPU fills, read-back buffers a copy fills, ray tracing's
 //! structures, scratch, decoded inputs, instance arrays and compacted sizes
 //! (zeroed by their maker), and a list's indirect arguments. Host copies of
-//! title memory, which are read where nothing was written, stay committed
+//! title memory are read where nothing was written: those in the PC's
+//! memory up to 1 MiB are cut here too, and the CPU zeroes the buffer's
+//! width when it is taken (`Host::shared_zeroed`; write-back memory, so a
+//! memset); larger ones, and those in the card's memory, stay committed
 //! (the fed graphics heap's is placed over a heap of its own, new and
 //! zeroed: `Host::uav_buffer_in_heap`).
+//!
+//! **A host copy's piece rests** ([`copy_buffer`]). A copy is held by more
+//! than the lists that use it: the table of title buffers, views, a thread's
+//! answers. The last of them may let it go while a list being recorded or a
+//! table not yet sent still names its address, and `crate::host::retire`
+//! drops at once when no submission is running. A piece taken again at
+//! once would be zeroed and filled for another copy before that list reads
+//! it. So the piece of a destroyed copy is given back only when three
+//! frames have begun since and every submission started by then has
+//! finished: the wait a view slot the title freed makes before it goes
+//! back to its pool (`crate::slotfree`, which shows why lists that can name
+//! it are submitted by then).
+//! [`rested`] gives back the pieces whose rest is over, once a submission.
+//! While two heaps' worth rest (no frame begins through a load, say), host
+//! copies are committed as before.
 //!
 //! A piece may also be taken with no buffer in it ([`Tiles`]): the memory
 //! that tiles of a reserved buffer are mapped to, ray tracing's structure
@@ -47,10 +65,10 @@
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -70,6 +88,13 @@ fn piece_len(size: u64) -> Option<u64> {
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
+/// The width of a buffer of `size` bytes (none is empty): every byte of it
+/// is the buffer's, and its piece ([`piece_len`]) has none fewer. What
+/// `Host::shared_zeroed` zeroes.
+pub(crate) fn width(size: u64) -> u64 {
+    size.max(1)
+}
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -81,7 +106,11 @@ pub(crate) enum Kind {
     /// Read-back memory.
     ReadBack = 2,
     /// System memory the CPU maps (write-back) and shaders read and write
-    /// (`Host::shared_buffer`'s).
+    /// (`Host::shared_buffer`'s): ray tracing's instance scratch
+    /// (`Host::shared_scratch`) and host copies of title memory
+    /// (`Host::shared_zeroed`). One kind for both: the scratch is small and
+    /// its heap stays as the kind's spare anyway, and a kind of the copies'
+    /// own would keep a second spare heap empty.
     Shared = 3,
 }
 
@@ -288,6 +317,120 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Frames the submit thread must have begun since a copy's buffer was
+/// destroyed before its piece's stamp is taken (module comment, "A host
+/// copy's piece rests"; `crate::slotfree`'s `FRAMES`).
+const REST_FRAMES: u64 = 3;
+
+/// The piece of a destroyed host copy, resting before it is given back.
+#[derive(Clone, Copy)]
+struct Rest {
+    pool: crate::hostmem::Pool,
+    kind: Kind,
+    heap: usize,
+    at: u64,
+    len: u64,
+    /// The frame its buffer was destroyed in.
+    frame: u64,
+    /// The last submission started when [`REST_FRAMES`] frames had begun
+    /// since; 0 until then.
+    stamp: u64,
+}
+
+/// The resting pieces, oldest first, so that their frames and stamps rise
+/// along the queue; those at `..stamped` have their stamp. `bytes`: their
+/// lengths' sum.
+struct Resting {
+    pieces: VecDeque<Rest>,
+    stamped: usize,
+    bytes: u64,
+}
+
+impl Resting {
+    const fn new() -> Self {
+        Self { pieces: VecDeque::new(), stamped: 0, bytes: 0 }
+    }
+
+    fn push(&mut self, rest: Rest) {
+        self.bytes += rest.len;
+        self.pieces.push_back(Rest { stamp: 0, ..rest });
+    }
+
+    /// Stamps with `started` the pieces [`REST_FRAMES`] frames old at
+    /// `frame`, and takes those whose stamp `finished` has reached. None is
+    /// taken before: a piece given back early could be zeroed under a list
+    /// that reads it, and one that waits only keeps its bytes a while.
+    fn ready(&mut self, frame: u64, started: u64, finished: u64) -> Vec<Rest> {
+        let stamp = started.max(1);
+        while let Some(r) = self.pieces.get_mut(self.stamped) {
+            if frame < r.frame.saturating_add(REST_FRAMES) {
+                break;
+            }
+            r.stamp = stamp;
+            self.stamped += 1;
+        }
+        let mut ready = Vec::new();
+        while self.stamped > 0
+            && let Some(r) = self.pieces.front()
+            && finished >= r.stamp
+        {
+            self.bytes -= r.len;
+            ready.extend(self.pieces.pop_front());
+            self.stamped -= 1;
+        }
+        ready
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+}
+
+static RESTING: Mutex<Resting> = Mutex::new(Resting::new());
+/// Lock-free mirror of `!RESTING.is_empty()`, for [`rested`].
+static ANY_RESTING: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of `RESTING`'s bytes, for [`copy_buffer`].
+static RESTING_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of resting pieces past which a host copy is committed again
+/// ([`copy_buffer`]) until some go back: two heaps. Pieces wait for frames
+/// to begin (`crate::frame::current`, the title's frame waits), and while
+/// none begin, through a load or a hang, none go back, nor would a heap
+/// made for more.
+const REST_MOST: u64 = 2 * HEAP;
+
+/// Whether `resting` bytes leave room for another host copy's piece.
+fn rest_has_room(resting: u64) -> bool {
+    resting < REST_MOST
+}
+
+/// A destroyed copy's piece rests ([`Resting`]), still counted in its pool.
+fn rest(rest: Rest) {
+    let mut resting = RESTING.lock().unwrap_or_else(|e| e.into_inner());
+    resting.push(rest);
+    RESTING_BYTES.store(resting.bytes, Ordering::Relaxed);
+    ANY_RESTING.store(true, Ordering::Release);
+}
+
+/// Once a submission (`Host::submit`, beside `crate::slotfree::send`): the
+/// pieces of destroyed host copies whose rest is over are given back.
+pub(crate) fn rested() {
+    if !ANY_RESTING.load(Ordering::Acquire) {
+        return;
+    }
+    let ready = {
+        let mut resting = RESTING.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = resting.ready(crate::frame::current(), crate::host::started(), crate::host::finished());
+        RESTING_BYTES.store(resting.bytes, Ordering::Relaxed);
+        ANY_RESTING.store(!resting.is_empty(), Ordering::Release);
+        ready
+    };
+    for r in ready {
+        crate::hostmem::piece_back(r.pool, r.kind.place(), r.len);
+        give(r.kind as usize, r.heap, r.at, r.len);
+    }
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
@@ -314,9 +457,10 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
-/// buffer: private data of the buffer, a minimal COM object (its first
-/// field the table of `IUnknown`'s three methods). Its bytes are counted in
-/// `pool` (`crate::hostmem`) while it is taken.
+/// buffer (a host copy's after its rest, [`rest`]): private data of the
+/// buffer, a minimal COM object (its first field the table of `IUnknown`'s
+/// three methods). Its bytes are counted in `pool` (`crate::hostmem`) while
+/// it is taken.
 #[repr(C)]
 struct Piece {
     methods: &'static Methods,
@@ -326,6 +470,8 @@ struct Piece {
     heap: usize,
     at: u64,
     len: u64,
+    /// A host copy's ([`copy_buffer`]).
+    rests: bool,
 }
 
 #[repr(C)]
@@ -366,10 +512,15 @@ impl Piece {
         // SAFETY: a live `Piece`.
         let left = unsafe { &*this.cast::<Piece>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `place`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
-            crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            if piece.rests {
+                let frame = crate::frame::current();
+                rest(Rest { pool: piece.pool, kind: piece.kind, heap: piece.heap, at: piece.at, len: piece.len, frame, stamp: 0 });
+            } else {
+                crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
+                give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            }
         }
         left
     }
@@ -388,11 +539,60 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    place(device, kind, pool, size, state, flags, false)
+}
+
+/// [`buffer`] for a host copy of title memory, whose piece rests once the
+/// host destroys it before it is given back (module comment, "A host copy's
+/// piece rests"); `None` also while [`REST_MOST`] bytes rest.
+#[track_caller]
+pub(crate) fn copy_buffer(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    let resting = RESTING_BYTES.load(Ordering::Relaxed);
+    if !rest_has_room(resting) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                resting_mb = resting >> 20,
+                "pieces of host copies wait for frames to begin before they go back: copies are committed until \
+                 some do (said once)"
+            );
+        });
+        return None;
+    }
+    place(device, kind, pool, size, state, flags, true)
+}
+
+/// Whether `buffer` is placed in a heap of ours (its piece is its private
+/// data), not committed.
+#[cfg(test)]
+pub(crate) fn placed_here(buffer: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query of a live buffer's private data.
+    unsafe { buffer.GetPrivateData(&KEY, &mut size, None) }.is_ok()
+}
+
+#[track_caller]
+fn place(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    rests: bool,
+) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
+        Width: width(size),
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -425,6 +625,7 @@ pub(crate) fn buffer(
         heap: number,
         at,
         len,
+        rests,
     }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
@@ -522,6 +723,68 @@ mod tests {
         assert_eq!(piece_len(MOST), Some(MOST));
         // Larger buffers are committed, not placed.
         assert_eq!(piece_len(MOST + 1), None);
+    }
+
+    /// A destroyed host copy's piece goes back only when three frames have
+    /// begun since and every submission started by then has finished, never
+    /// earlier, oldest first; one destroyed later waits its own frames.
+    #[test]
+    fn a_copy_piece_rests_three_frames_and_the_submissions_started_by_then() {
+        let piece = |at: u64, frame: u64| Rest {
+            pool: crate::hostmem::Pool::Copies,
+            kind: Kind::Shared,
+            heap: 2,
+            at,
+            len: STEP,
+            frame,
+            stamp: 7,
+        };
+        let mut resting = Resting::new();
+        resting.push(piece(0, 10));
+        resting.push(piece(STEP, 11));
+        assert_eq!(resting.pieces[0].stamp, 0, "pushed unstamped");
+        assert_eq!(resting.bytes, 2 * STEP);
+        assert!(resting.ready(12, 5, 5).is_empty(), "two frames since");
+        // Frame 13: the first is stamped with submission 8, not yet finished.
+        assert!(resting.ready(13, 8, 7).is_empty());
+        assert!(resting.ready(13, 9, 7).is_empty(), "a later submission does not move its stamp");
+        // Frame 14: the second is stamped with 9; 8 has finished.
+        let ready = resting.ready(14, 9, 8);
+        assert_eq!(ready.iter().map(|r| (r.at, r.stamp)).collect::<Vec<_>>(), vec![(0, 8)]);
+        assert_eq!(resting.bytes, STEP);
+        assert!(resting.ready(20, 12, 8).is_empty(), "9 has not finished");
+        let ready = resting.ready(20, 12, 9);
+        assert_eq!(ready.iter().map(|r| (r.at, r.stamp)).collect::<Vec<_>>(), vec![(STEP, 9)]);
+        assert!(resting.is_empty() && resting.stamped == 0 && resting.bytes == 0);
+        // Before any submission (started 0) the stamp is 1, which waits for one.
+        resting.push(piece(0, 0));
+        assert!(resting.ready(3, 0, 0).is_empty());
+        assert_eq!(resting.ready(3, 0, 1).len(), 1);
+    }
+
+    /// Host copies are committed again once two heaps' worth of pieces
+    /// rest, and placed below that.
+    #[test]
+    fn copies_are_committed_while_two_heaps_of_pieces_rest() {
+        assert!(rest_has_room(0));
+        assert!(rest_has_room(2 * HEAP - STEP));
+        assert!(!rest_has_room(2 * HEAP));
+        assert!(!rest_has_room(u64::MAX));
+    }
+
+    /// What `Host::shared_zeroed` zeroes is the buffer's width: a byte at
+    /// least, and never past the buffer's piece.
+    #[test]
+    fn a_zeroed_buffer_is_zeroed_over_its_width_and_inside_its_piece() {
+        assert_eq!(width(0), 1);
+        assert_eq!(width(256), 256);
+        assert_eq!(width(STEP), STEP);
+        assert_eq!(width(4 << 20), 4 << 20);
+        for size in [0, 1, 255, STEP - 1, STEP, STEP + 1, 4 << 20, MOST - 1, MOST] {
+            let len = piece_len(size).expect("placed");
+            assert!(width(size) <= len, "{size}: width {} past its piece of {len}", width(size));
+            assert!(len - width(size) < STEP, "{size}: piece {len} a step longer than needed");
+        }
     }
 
     /// A heap as large as its largest piece: that piece fills it and

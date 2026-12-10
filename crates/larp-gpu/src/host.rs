@@ -1368,6 +1368,19 @@ fn notes_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_NOTE_BUFFERS").is_some_and(|v| v == "1"))
 }
 
+/// The largest host copy [`Host::shared_zeroed`] places in a heap of ours
+/// and zeroes on the CPU. A memset of 1 MiB takes about 0.1 ms at 10 GB/s;
+/// a committed buffer took 0.31 ms (a texture, `crate::texheap`) to
+/// 0.45 ms (a buffer object's copy) where it was measured. Over 1 MiB the
+/// memset nears that, and the copy stays committed (the GPU's own copies
+/// share heaps up to the same size, `crate::ownedslab`).
+const ZEROED_MOST: u64 = 1 << 20;
+
+/// Whether a host copy of `size` bytes is placed and zeroed on the CPU.
+fn zeroed_in_heap(size: u64) -> bool {
+    size <= ZEROED_MOST
+}
+
 /// `LARP_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
 /// more as it is made (what it is for, its size, its address on the card),
 /// and one as the host destroys it ([`Gone`]), to name the objects whose
@@ -11532,6 +11545,8 @@ impl Host {
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
+        // Pieces of destroyed host copies whose rest is over, by the same wait.
+        crate::heaps::rested();
         let this_submission = active.advance_started();
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -18788,21 +18803,60 @@ impl Host {
     /// committed one where none can be placed.
     #[track_caller]
     pub(crate) fn shared_scratch(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        if let Some(buffer) = crate::heaps::buffer(
-            &self.device,
-            crate::heaps::Kind::Shared,
-            pool,
-            size,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ) {
-            let mut data = std::ptr::null_mut();
-            // SAFETY: a live buffer in memory the CPU maps, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
-                return Some((buffer, data.cast()));
-            }
+        // Not in a closure: the committed one's maker is said as the caller
+        // (`crate::made::at`).
+        match self.shared_placed(pool, size, false) {
+            Some(placed) => Some(placed),
+            None => self.shared_buffer(pool, size),
         }
-        self.shared_buffer(pool, size)
+    }
+
+    /// [`Host::shared_buffer`] for host copies of title memory, which are
+    /// read where nothing was written: up to [`ZEROED_MOST`], a piece of a
+    /// heap of ours (`crate::heaps::copy_buffer`), its width zeroed here by
+    /// the CPU as a committed buffer starts zeroed; a committed one above
+    /// that or where none can be placed. The memory is write-back, so the
+    /// zeroing is a CPU fill that the next submission sees as it sees every
+    /// other CPU write into the copy. The piece was another copy's only if
+    /// that copy was destroyed and its piece then rested past the
+    /// submissions that could still name it (`crate::heaps`, "A host copy's
+    /// piece rests"): the card reads none of the bytes zeroed here.
+    #[track_caller]
+    pub(crate) fn shared_zeroed(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let placed = if zeroed_in_heap(size) { self.shared_placed(pool, size, true) } else { None };
+        let Some((buffer, data)) = placed else {
+            return self.shared_buffer(pool, size);
+        };
+        // Counted as `shared_buffer` counts the committed ones: copies made.
+        MADE[2].fetch_add(1, Ordering::Relaxed);
+        MADE[3].fetch_add(size, Ordering::Relaxed);
+        // SAFETY: the buffer is mapped whole at `data`, and its width is
+        // `crate::heaps::width(size)` bytes.
+        unsafe { std::ptr::write_bytes(data, 0, crate::heaps::width(size) as usize) };
+        note_buffer("shared", &buffer, size);
+        Some((buffer, data))
+    }
+
+    /// A buffer in system memory the CPU maps and shaders read and write,
+    /// placed in a heap of ours (`crate::heaps::Kind::Shared`) and mapped,
+    /// its bytes as the piece's last buffer left them; with `copy`, a host
+    /// copy's, whose piece rests when it is destroyed
+    /// (`crate::heaps::copy_buffer`). `None` where it cannot be placed or
+    /// mapped.
+    #[track_caller]
+    fn shared_placed(&self, pool: Pool, size: u64, copy: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        let (kind, state, flags) =
+            (crate::heaps::Kind::Shared, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        // Called, not through a pointer: a heap made is said as the caller's.
+        let buffer = if copy {
+            crate::heaps::copy_buffer(&self.device, kind, pool, size, state, flags)
+        } else {
+            crate::heaps::buffer(&self.device, kind, pool, size, state, flags)
+        }?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live buffer in memory the CPU maps, mapped whole.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+        Some((buffer, data.cast()))
     }
 
     /// A buffer in system memory the CPU maps and shaders read and write,
@@ -20222,6 +20276,69 @@ mod initialized_host_tests {
         assert!(cell.get().is_none());
         cell.set(Some(7)).expect("set test host");
         assert_eq!(initialized(&cell), Some(&7));
+    }
+}
+
+#[cfg(test)]
+mod shared_zeroed_tests {
+    use super::{ZEROED_MOST, host, zeroed_in_heap};
+    use crate::hostmem::Pool;
+
+    /// Up to 1 MiB a host copy is placed and zeroed on the CPU; above, it
+    /// is committed.
+    #[test]
+    fn host_copies_up_to_a_mib_are_placed() {
+        assert!(zeroed_in_heap(1));
+        assert!(zeroed_in_heap(64 << 10));
+        assert!(zeroed_in_heap(ZEROED_MOST));
+        assert!(!zeroed_in_heap(ZEROED_MOST + 1));
+        assert!(!zeroed_in_heap(4 << 20));
+    }
+
+    /// A host copy placed on the piece a buffer before it wrote reads zero
+    /// over its whole width, as a committed one does; one over
+    /// [`ZEROED_MOST`] is committed, and zeroed too.
+    #[test]
+    fn a_placed_host_copy_starts_zeroed_where_the_last_buffer_wrote() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let size: u64 = (64 << 10) + 256;
+        // Another test's buffers may take the piece between the two: tried
+        // again until the copy lands on it.
+        let mut reused = false;
+        for _ in 0..8 {
+            let (before, data) = host.shared_scratch(Pool::Copies, size).expect("a shared buffer");
+            assert!(crate::heaps::placed_here(&before), "the scratch buffer was not placed");
+            // SAFETY: mapped whole, `size` bytes; a plain query.
+            let dirty = unsafe {
+                std::ptr::write_bytes(data, 0xa5, size as usize);
+                before.GetGPUVirtualAddress()
+            };
+            // Its piece back at once (a scratch buffer's does not rest).
+            drop(before);
+            let (copy, data) = host.shared_zeroed(Pool::Copies, size).expect("a host copy");
+            assert!(crate::heaps::placed_here(&copy), "the host copy was not placed");
+            // SAFETY: plain queries of a live buffer.
+            let (width, at) = unsafe { (copy.GetDesc().Width, copy.GetGPUVirtualAddress()) };
+            assert_eq!(width, size);
+            // SAFETY: mapped whole, `size` bytes, alive with `copy`.
+            let bytes = unsafe { std::slice::from_raw_parts(data, size as usize) };
+            assert!(bytes.iter().all(|&b| b == 0), "a placed host copy holds its piece's old bytes");
+            if at == dirty {
+                reused = true;
+                break;
+            }
+        }
+        assert!(reused, "no host copy landed on the piece the scratch buffer wrote");
+
+        let large = ZEROED_MOST + 1;
+        let (committed, data) = host.shared_zeroed(Pool::Copies, large).expect("a large host copy");
+        assert!(!crate::heaps::placed_here(&committed), "a copy over the most placed was placed");
+        // SAFETY: mapped whole, `large` bytes, alive with `committed`.
+        let bytes = unsafe { std::slice::from_raw_parts(data, large as usize) };
+        assert!(bytes.iter().all(|&b| b == 0));
     }
 }
 
