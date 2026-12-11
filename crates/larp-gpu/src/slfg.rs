@@ -155,6 +155,8 @@ static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Why Streamline is not in, for the menu's status.
 static WHY_NOT: OnceLock<String> = OnceLock::new();
+/// The card Streamline's support was checked on ([`default_adapter`]).
+static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 
 struct Proxies {
     _device: ID3D12Device,
@@ -196,8 +198,8 @@ pub(crate) fn buffers() -> u32 {
 /// The folder Streamline is loaded from: `LARP_STREAMLINE_DIR`, else the
 /// first of the usual places that holds the interposer.
 pub fn dir() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(v));
+    if let Some(v) = larp_core::config::env_path("LARP_STREAMLINE_DIR") {
+        return Some(v);
     }
     usual_dirs().into_iter().find(|d| d.join(INTERPOSER).is_file())
 }
@@ -209,8 +211,8 @@ fn usual_dirs() -> Vec<PathBuf> {
         candidates.push(exe_dir.join("streamline"));
         candidates.push(exe_dir.join("dlss"));
     }
-    if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(dlss));
+    if let Some(dlss) = larp_core::config::env_path("LARP_DLSS_PATH") {
+        candidates.push(dlss);
     }
     candidates
 }
@@ -232,8 +234,8 @@ pub struct MissingFile {
 /// verified here: [`init`] does both.
 pub fn find_runtime() -> Result<PathBuf, MissingFile> {
     let Some(dir) = dir().filter(|d| d.join(INTERPOSER).is_file()) else {
-        let searched = match std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
-            Some(v) => vec![PathBuf::from(v)],
+        let searched = match larp_core::config::env_path("LARP_STREAMLINE_DIR") {
+            Some(v) => vec![v],
             None => usual_dirs(),
         };
         return Err(MissingFile { file: INTERPOSER, searched });
@@ -318,6 +320,9 @@ fn load_and_init() -> Result<(), String> {
     }
     let adapter = default_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
+    if let Some(luid) = luid {
+        let _ = CHECKED_ON.set(luid);
+    }
     let supported = |feature: u32, name: &str| -> bool {
         let Some(luid) = luid else { return false };
         let info = abi::AdapterInfo {
@@ -372,15 +377,45 @@ fn requirements(sl: &Sl, feature: u32) -> String {
     )
 }
 
+/// The card the host device is made on first (`host::create_host_device`,
+/// #852): the first hardware card of DXGI's high-performance order, else
+/// DXGI's first card. On a hybrid laptop DXGI's first card is often the
+/// integrated GPU, which Streamline was asked about before (#617).
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     // SAFETY: plain factory and adapter queries.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
+        let mut listed = Vec::new();
+        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            // As in create_host_device: the order ends at the first error.
+            while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                listed.len() as u32,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) {
+                listed.push(adapter.GetDesc1().ok());
+            }
+        }
+        let desc = match first_tried(&listed) {
+            // A card without a description is tried there too; it has no
+            // LUID to check here.
+            Some(at) => listed[at]?,
+            None => CreateDXGIFactory1::<IDXGIFactory1>()
+                .ok()?
+                .EnumAdapters1(0)
+                .ok()?
+                .GetDesc1()
+                .ok()?,
+        };
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
     }
+}
+
+/// The place of the first card of `listed` that `create_host_device` tries:
+/// not a software adapter (a card without a description is tried too).
+fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
+    listed.iter().position(|desc| {
+        desc.is_none_or(|desc| desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0)
+    })
 }
 
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
@@ -540,6 +575,68 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
     }
 }
 
+/// Why Streamline stays out: the host device was made on another card than
+/// its support was checked on (that card could not make the device the
+/// layer needs, and `create_host_device` went on to the next one).
+fn another_card(
+    checked: Option<windows::Win32::Foundation::LUID>,
+    made: windows::Win32::Foundation::LUID,
+) -> Option<String> {
+    let checked = checked?;
+    (checked != made)
+        .then(|| "the device was made on a different card from the one checked".to_owned())
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::{another_card, first_tried};
+    use windows::Win32::Foundation::LUID;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE};
+
+    fn luid(low: u32) -> LUID {
+        LUID {
+            LowPart: low,
+            HighPart: 0,
+        }
+    }
+
+    fn card(low: u32, software: bool) -> DXGI_ADAPTER_DESC1 {
+        DXGI_ADAPTER_DESC1 {
+            AdapterLuid: luid(low),
+            Flags: if software {
+                DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32
+            } else {
+                0
+            },
+            ..Default::default()
+        }
+    }
+
+    /// #617: checked on the integrated GPU, device made on the dedicated one.
+    #[test]
+    fn streamline_stays_out_when_the_device_is_on_another_card() {
+        assert_eq!(another_card(Some(luid(1)), luid(1)), None);
+        assert_eq!(another_card(None, luid(1)), None);
+        assert!(
+            another_card(Some(luid(2)), luid(1)).is_some_and(|why| why.contains("different card"))
+        );
+    }
+
+    #[test]
+    fn the_first_hardware_card_of_the_order_is_checked() {
+        let order = [
+            Some(card(9, true)),
+            Some(card(1, false)),
+            Some(card(2, false)),
+        ];
+        assert_eq!(first_tried(&order), Some(1));
+        // A card without a description is tried, as create_host_device does.
+        assert_eq!(first_tried(&[Some(card(9, true)), None]), Some(1));
+        assert_eq!(first_tried(&[Some(card(9, true))]), None);
+        assert_eq!(first_tried(&[]), None);
+    }
+}
+
 /// The host device is made: it is handed to Streamline, and the direct
 /// queue is made through Streamline's device proxy. The native queue behind
 /// that proxy is returned for the host's own submissions (the swap chain is
@@ -547,6 +644,14 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 /// queue as before.
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     if !SUPPORTED.load(Acquire) {
+        return None;
+    }
+    // SAFETY: a plain query of the device.
+    let made = unsafe { device.GetAdapterLuid() };
+    if let Some(why) = another_card(CHECKED_ON.get().copied(), made) {
+        SUPPORTED.store(false, Release);
+        tracing::warn!("Streamline frame generation: {why}; larp's own present stays");
+        let _ = WHY_NOT.set(why);
         return None;
     }
     let sl = SL.get()?;
@@ -721,6 +826,8 @@ struct State {
     stepped_down: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
+    /// Render, motion-vector and output sizes of the last usable present.
+    previous_sizes: Option<[[u32; 2]; 3]>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -730,6 +837,25 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Where the picture is in a back buffer of `size`: the part `bars` (the
+/// window's aspect viewport) covers, or all of it where there are no bars.
+fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
+    bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
+}
+
+/// The back buffer's pixels a viewport covers (the pixels whose centres
+/// are inside it), as Streamline's extent.
+fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
+    let edge = |x: f32| (x - 0.5).ceil().max(0.0) as u32;
+    let (left, top) = (edge(v.TopLeftX), edge(v.TopLeftY));
+    abi::Extent {
+        top,
+        left,
+        width: edge(v.TopLeftX + v.Width).saturating_sub(left),
+        height: edge(v.TopLeftY + v.Height).saturating_sub(top),
+    }
+}
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
@@ -744,6 +870,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -754,58 +882,64 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        switch(functions, state, false, wanted, size);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
-    let tagged = match &inputs {
-        Some(f) => {
-            let constants = f.constants();
-            // SAFETY: constants for this frame and viewport.
-            let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            }
-            let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-            let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let tags = [
-                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-            ];
-            // SAFETY: tags of live textures of ours in their state of rest;
-            // the lists that wrote them were submitted before this present.
-            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            }
-            once!(
-                info,
-                render = ?f.render,
-                motion_vectors = ?f.vectors_size,
-                back_buffer = ?size,
-                camera = f.camera,
-                near = constants.camera_near,
-                far = constants.camera_far,
-                fov = constants.camera_fov,
-                depth_inverted = constants.depth_inverted,
-                jitter = ?constants.jitter_offset,
-                mvec_scale = ?constants.mvec_scale,
-                "Streamline: the first frame with depth and motion vectors tagged"
-            );
-            code == 0
+    let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let tagged = inputs.as_ref().is_some_and(|f| {
+        let constants = f.constants(previous_sizes != sizes);
+        // SAFETY: constants for this frame and viewport.
+        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        if code != 0 {
+            once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
+            return false;
         }
-        None => {
-            if state.on {
-                // No upscaling this frame (a menu, a load): what was tagged
-                // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-                // SAFETY: null tags.
-                unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            }
-            false
+        let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
+        let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        // Where the picture is in the back buffer: all of it, or the middle
+        // with bars where the window's aspect differs (`planes::aspect_viewport`).
+        // Untold, DLSS-G lays the depth and vectors over the whole buffer, the
+        // bars included, so they miss the picture and every edge that moves
+        // gets a halo in the generated frames (a 2560x1440 swap chain on a
+        // 3440x1440 monitor: each vector 1.34x too wide).
+        let picture = picture_in(crate::planes::aspect_viewport(size), size);
+        let tags = [
+            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
+            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
+        ];
+        // SAFETY: tags of live textures of ours in their state of rest;
+        // the lists that wrote them were submitted before this present.
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        if code != 0 {
+            once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
+            return false;
         }
-    };
+        once!(
+            info,
+            render = ?f.render,
+            motion_vectors = ?f.vectors_size,
+            back_buffer = ?size,
+            camera = f.has_camera(),
+            near = constants.camera_near,
+            far = constants.camera_far,
+            fov = constants.camera_fov,
+            depth_inverted = constants.depth_inverted,
+            jitter = ?constants.jitter_offset,
+            mvec_scale = ?constants.mvec_scale,
+            picture = ?picture,
+            "Streamline: the first frame with depth and motion vectors tagged"
+        );
+        true
+    });
+    if !tagged && state.on {
+        // A menu, load or rejected input invalidates the previous tags.
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
+            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        // SAFETY: null tags.
+        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+    }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
@@ -814,6 +948,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
     }
     switch(functions, state, tagged, wanted, size);
+    if tagged && state.on {
+        state.previous_sizes = sizes;
+    }
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -959,6 +1096,7 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
     }
 }
@@ -1016,6 +1154,26 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_barred_picture_is_its_part_of_the_back_buffer() {
+        // 2560x1440 shown on 3440x1440: 1905.1 wide, centred.
+        let w = 2560.0 * (2560.0 / 1440.0) / (3440.0 / 1440.0);
+        let v = D3D12_VIEWPORT { TopLeftX: (2560.0 - w) / 2.0, TopLeftY: 0.0, Width: w, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let e = picture_extent(&v);
+        assert_eq!((e.top, e.height), (0, 1440));
+        assert!(e.width == 1905 || e.width == 1906, "{e:?}");
+        assert!(e.left.abs_diff(2560 - e.left - e.width) <= 1, "{e:?}");
+        // 2560x1440 shown on 1920x1200: 1296 high, 72 rows of bar above and below.
+        let v = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 72.0, Width: 2560.0, Height: 1296.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        assert_eq!(picture_extent(&v), abi::Extent { top: 72, left: 0, width: 2560, height: 1296 });
+        // No bars (a matching aspect, or LARP_STRETCH=1): the whole buffer, not an empty extent.
+        assert_eq!(picture_in(None, [2560, 1440]), abi::Extent::sized([2560, 1440]));
+        assert_eq!(picture_in(Some(v), [2560, 1440]), picture_extent(&v));
+        // A viewport over all of it: the whole buffer too.
+        let whole = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 2560.0, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        assert_eq!(picture_extent(&whole), abi::Extent::sized([2560, 1440]));
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {

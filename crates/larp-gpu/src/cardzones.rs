@@ -120,11 +120,12 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
-/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0).
+/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES` on, in
+/// the switch words of `larp_core::switch`: `set LARP_CARD_TIMES=0 && ...`
+/// stores `"0 "`, which is off).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -235,6 +236,12 @@ impl OnList {
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
+}
+
+/// Discards any recorded marks on a list that is skipped without submission,
+/// so `landed` does not read stale or unpopulated GPU timestamps for it.
+pub(crate) fn discard(list: &HostList) {
+    list.zones.reset();
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one

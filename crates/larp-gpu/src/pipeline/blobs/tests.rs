@@ -142,20 +142,31 @@ fn entry(store: &Store) -> PathBuf {
     path_of(store.entries.as_deref().unwrap(), PSO)
 }
 
+/// How long the writer may take to finish a store's entries before the
+/// test calls it hung. Only a guard against a hang: the writer is one
+/// thread below normal priority behind every test's entries, which a
+/// loaded runner has taken more than 5 s to reach, so no test asserts how
+/// soon an entry is written.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+/// Waits until the writer has finished with every entry `store` gave it
+/// (it takes each off `store.pending` once written, or once its write
+/// failed), then asserts that the entry on disk is `blob`.
 fn await_persistence(store: &Store, blob: &[u8]) {
     let path = entry(store);
-    let bytes = [header(blob).as_slice(), blob].concat();
     let began = Instant::now();
-    loop {
-        if fs::read(&path).is_ok_and(|actual| actual == bytes) {
-            break;
-        }
+    while !store.pending.lock().unwrap().is_empty() {
         assert!(
-            began.elapsed() < Duration::from_secs(5),
-            "entry did not reach disk: {path:?}"
+            began.elapsed() < HANG_GUARD,
+            "the writer still had {path:?} after {HANG_GUARD:?}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    let bytes = [header(blob).as_slice(), blob].concat();
+    assert!(
+        fs::read(&path).is_ok_and(|actual| actual == bytes),
+        "entry did not reach disk: {path:?}"
+    );
 }
 
 #[test]
@@ -480,6 +491,20 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("0")));
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
+}
+
+#[test]
+fn prepare_host_skips_vkd3d_app_cache_when_blobs_are_off() {
+    assert_eq!(vkd3d_app_cache_config(true, true, false, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, false, "no_descriptor_heap"), None);
+    assert_eq!(vkd3d_app_cache_config(false, true, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, false, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, true, ""), Some(APP_CACHE.to_owned()));
+    assert_eq!(
+        vkd3d_app_cache_config(true, true, true, "no_descriptor_heap"),
+        Some(format!("no_descriptor_heap,{APP_CACHE}"))
+    );
+    assert_eq!(vkd3d_app_cache_config(true, true, true, "no_descriptor_heap,pipeline_library_app_cache"), None);
 }
 
 /// The only user of [`in_play`] among the tests, so no other test writes

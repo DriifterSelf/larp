@@ -23,6 +23,7 @@ pub fn run(
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
+    let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
     match build {
@@ -30,7 +31,7 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = title_dir(exe);
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -48,13 +49,14 @@ pub fn run(
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
-    let image = larp_loader::load(&prepared, &images)?;
+    // Keep an owner in this scope until the watchdog guard has joined its worker.
+    let image = Arc::new(larp_loader::load(&prepared, &images)?);
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
+    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
-    quiet_title_watchdog(image.base(), &prepared.original_hash);
+
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -135,38 +137,62 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default), chosen once at start:
-    //     LARP_CONTROLS=mnk                      -> keyboard key caps
-    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //   LARP_PROMPTS=auto (default):
+    //     LARP_CONTROLS=auto: follow the last device used, prompts already on
+    //       screen included (key caps after a key or the mouse; PlayStation
+    //       symbols after a DualSense/DS4; stock Xbox prompts after another
+    //       pad). Until anything is used, as below.
+    //     otherwise, chosen once at start:
+    //       LARP_CONTROLS=mnk                      -> keyboard key caps
+    //       a DualSense/DS4 pad is connected       -> PlayStation prompts
+    //       LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
+    //       no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
+        use larp_game::prompts::Style;
+        let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
+        let at_start = match asked {
             PromptsAsked::Auto => auto_prompt_style(),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            
-            if style == larp_game::prompts::Style::KeyCaps
+        let live = asked == PromptsAsked::Auto
+            && larp_hle::modules::gameinput::mouse::controls_mode()
+                == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;
+        let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
+            Some((
+                vec![Style::KeyCaps, Style::PlayStation],
+                Box::new(move || {
+                    follow_last_input(larp_hle::modules::gameinput::last_input(), at_start)
+                }),
+                "Following the last device used",
+            ))
+        } else {
+            at_start.map(|style| {
+                let label = match style {
+                    Style::PlayStation => "PlayStation symbols",
+                    Style::KeyCaps => "Keyboard key caps",
+                };
+                let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
+                (vec![style], pick, label)
+            })
+        };
+        if let Some((styles, pick, label)) = plan {
+            if styles.contains(&Style::KeyCaps)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-            
+
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
@@ -193,7 +219,7 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if uses_native_ultrawide(res) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -226,8 +252,11 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -249,6 +278,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
@@ -278,13 +308,43 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Start only after setup succeeds, immediately before title code can run.
+    // The guard joins its worker before the mapped image is released.
+    let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let main =
+        unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+fn uses_native_ultrawide(size: (u32, u32)) -> bool {
+    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+}
+
+#[cfg(test)]
+#[test]
+fn native_ultrawide_modes_are_explicit_startup_choices() {
+    use larp_game::settings::{SETTINGS, When, size_of};
+
+    let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
+    assert!(matches!(setting.when, When::Start(_)));
+    for (label, size) in [
+        ("3840x1200", (3840, 1200)),
+        ("3440x1440", (3440, 1440)),
+        ("5120x1440", (5120, 1440)),
+    ] {
+        let choice = setting.choices.iter().find(|c| c.text == label);
+        assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
+        assert!(uses_native_ultrawide(size), "{label}");
+    }
+    assert!(!uses_native_ultrawide((3840, 2160)));
+    assert!(!uses_native_ultrawide((2560, 800)));
+    assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
@@ -468,6 +528,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
+        // #4191: frame generation goes by the layer's upscaler, and the menu
+        // still takes it; said here, with what an UPDATE package alone lacks.
+        println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
+        if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
+            println!("dlss           {hint}");
+        }
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -487,6 +553,30 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What to say where neither the `fsr` nor the `dlss` folder is in
+/// `exe_dir` (larp.exe's): an UPDATE package extracted into a new folder
+/// has neither, and then no upscaler or frame generation of the layer's.
+fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
+    (!exe_dir.join("fsr").is_dir() && !exe_dir.join("dlss").is_dir()).then_some(
+        "neither an fsr nor a dlss folder is beside larp.exe: the FULL package carries both, the UPDATE package neither (it goes over a FULL install)",
+    )
+}
+
+#[cfg(test)]
+mod runtimes_hint_tests {
+    /// #4191: the UPDATE package alone has no `fsr` folder.
+    #[test]
+    fn the_hint_is_given_only_where_both_folders_are_missing() {
+        let dir = std::env::temp_dir().join(format!("larp-runtimes-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::runtimes_hint(&dir).is_some());
+        std::fs::create_dir_all(dir.join("fsr")).unwrap();
+        assert!(super::runtimes_hint(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.
@@ -612,14 +702,72 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
+        // Released on every path out of `hold`, including a panicking `f`:
+        // otherwise a panic inside a DLL load leaves the count at 1 and the
+        // owner at a dead thread, and every later `hold` waits forever.
+        struct Release<'a>(&'a LoaderLock);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
         }
-        result
+        let _release = Release(self);
+        f()
+    }
+}
+
+#[cfg(test)]
+mod loader_lock_tests {
+    use super::LoaderLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    /// A panicking closure inside `hold` must not leak the lock: later
+    /// `hold`s from other threads must still get in (pre-fix they hang,
+    /// because the owner stays `Some(dead thread)` and the count at 1).
+    #[test]
+    fn hold_releases_the_lock_when_the_closure_panics() {
+        let lock = Arc::new(LoaderLock::default());
+        let panicked = {
+            let lock = lock.clone();
+            // Keep the panic message out of the test log.
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let result = std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock.hold(|| panic!("dll load failed"))))
+            })
+            .join()
+            .expect("the worker thread itself must not panic");
+            std::panic::set_hook(hook);
+            result
+        };
+        assert!(panicked.is_err(), "the panic must propagate out of hold");
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let lock = lock.clone();
+            let counter = counter.clone();
+            std::thread::spawn(move || {
+                lock.hold(|| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                });
+                let _ = tx.send(());
+            })
+        };
+        // Fail rather than hang if the lock leaked.
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "hold() deadlocked after a panicking load"
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        let _ = worker.join();
     }
 }
 
@@ -684,6 +832,26 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     style
 }
 
+/// What `LARP_PROMPTS=auto` shows under `LARP_CONTROLS=auto` for the last
+/// device used: key caps for the keyboard and mouse, PlayStation symbols for
+/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
+/// say what it is) PlayStation symbols when a PlayStation pad was there at
+/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
+/// used.
+fn follow_last_input(
+    last: Option<larp_hle::modules::gameinput::LastInput>,
+    at_start: Option<larp_game::prompts::Style>,
+) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::LastInput;
+    match last {
+        None => at_start,
+        Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+        Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+    }
+}
+
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
 /// (an empty XInput slot is slow to answer).
 fn pick_prompt_style(
@@ -706,7 +874,8 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
+    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
+    use larp_hle::modules::gameinput::LastInput;
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
@@ -751,6 +920,30 @@ mod prompt_style_tests {
     }
 
     #[test]
+    fn auto_prompts_follow_the_last_device_used() {
+        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
+            assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
+            assert_eq!(
+                follow_last_input(Some(LastInput::KeyboardMouse), at_start),
+                Some(Style::KeyCaps),
+                "{at_start:?}"
+            );
+            assert_eq!(
+                follow_last_input(Some(LastInput::PlayStationPad), at_start),
+                Some(Style::PlayStation),
+                "{at_start:?}"
+            );
+        }
+        // Started on key caps with no pad, then picked up an Xbox pad.
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
+        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
+        assert_eq!(
+            follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)),
+            Some(Style::PlayStation)
+        );
+    }
+
+    #[test]
     fn no_controller_shows_key_caps() {
         assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
     }
@@ -768,14 +961,11 @@ mod prompt_style_tests {
 
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
-/// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
+/// environment does not set (or sets blank) is set from it, each budget the command line
+/// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    #[cfg(windows)]
-    larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = title_dir(exe);
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
@@ -879,7 +1069,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
     ];
     for (key, var, to) in vars {
-        if std::env::var_os(var).is_some() {
+        if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
             continue;
         }
         if let Some(to) = value(key).as_deref().and_then(to) {
@@ -901,23 +1091,120 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
 /// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
 /// set again every half second, as the title may clear it while it starts.
 /// Off by default: with it a real hang stays a hang instead of ending.
-fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+struct QuietTitleWatchdog {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for QuietTitleWatchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            // Wake the worker immediately; joining guarantees it can no longer
+            // touch the mapped image when run returns and drops it.
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
     if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
-        return;
+        return None;
     }
     let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
-        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
-        return;
+        eprintln!(
+            "LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone"
+        );
+        return None;
     };
     eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
-    let started = std::thread::Builder::new().name("larp-watchdog-off".to_owned()).spawn(move || loop {
-        // SAFETY: a byte of the image's writable data (the flag the
-        // watchdog reads), found by `watchdog_quit_flag`.
-        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
-        byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    });
-    if let Err(error) = started {
-        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = std::sync::Arc::clone(&stop);
+    let worker = std::thread::Builder::new()
+        .name("larp-watchdog-off".to_owned())
+        .spawn(move || {
+            // SAFETY: the guard joins this worker before the mapped image is
+            // dropped, so this writable byte remains valid for the worker's life.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::park_timeout(std::time::Duration::from_millis(500));
+            }
+        });
+    match worker {
+        Ok(worker) => Some(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        }),
+        Err(error) => {
+            eprintln!(
+                "LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}"
+            );
+            None
+        }
+    }
+}
+
+/// Directory containing `exe`. `Path::parent` returns `Some("")` for a bare
+/// filename like `game.exe`; map that to `"."` so `std::path::absolute` and
+/// `G:` virtual-drive mounting resolve against the current working directory
+/// instead of an empty root path.
+fn title_dir(exe: &Path) -> &Path {
+    exe.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(test)]
+mod title_dir_tests {
+    use super::title_dir;
+    use std::path::Path;
+
+    #[test]
+    fn bare_filename_resolves_to_current_directory() {
+        let dir = title_dir(Path::new("game.exe"));
+        assert_eq!(dir, Path::new("."));
+        assert!(
+            std::path::absolute(dir).is_ok(),
+            "title_dir must be accepted by std::path::absolute for G: mounting"
+        );
+    }
+
+    #[test]
+    fn explicit_directories_are_preserved() {
+        assert_eq!(title_dir(Path::new(r".\game.exe")), Path::new("."));
+        assert_eq!(title_dir(Path::new(r"sub\game.exe")), Path::new("sub"));
+        assert_eq!(title_dir(Path::new(r"D:\titles\game.exe")), Path::new(r"D:\titles"));
+        assert_eq!(title_dir(Path::new(r"D:\game.exe")), Path::new(r"D:\"));
+    }
+}
+
+#[cfg(test)]
+mod quiet_title_watchdog_tests {
+    use super::QuietTitleWatchdog;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn dropping_the_guard_stops_and_joins_its_worker() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_finished = Arc::clone(&finished);
+        let worker = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            worker_finished.store(true, Ordering::Release);
+        });
+
+        drop(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        });
+        assert!(finished.load(Ordering::Acquire));
     }
 }

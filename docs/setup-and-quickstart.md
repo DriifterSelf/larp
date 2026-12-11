@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository (**LarpCity**, `github.com/larpcity/larp`) contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
 
@@ -8,13 +8,13 @@
 
 To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
+2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
 
 > [!WARNING]
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Larp\` folder to update without losing saves or caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Larp\` folder to update without losing saves or caches.
 
 Expected `Larp\` folder layout:
 ```text
@@ -28,9 +28,9 @@ Larp\
 ├── mods\                 (optional — drop .dll / .asi trainers here)
 ├── mfg\                  (optional — drop external winmm.dll / MFGUnlocker.dll here; also needs bin\streamline\ and LARP_MFG_UNLOCKER=1)
 └── bin\
-    ├── larp.exe          <-- replace this with the Enhanced release binary
+    ├── larp.exe          <-- replace this with the LarpCity release binary
     ├── launch.ps1
-    ├── SDL3.dll
+    ├── SDL3.dll          (optional — not in the package; for Switch Pro, 8BitDo and generic pads, see docs/controls-and-input.md §3)
     ├── dlss\               (DLSS; can also hold the Streamline DLLs)
     ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also used when LARP_FG_BACKEND=streamline)
     ├── fsr\
@@ -48,7 +48,7 @@ Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpa
 ### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
 
-With the Enhanced `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\larp.exe` path):
+With LarpCity's `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\larp.exe` path):
 
 - **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
   ```powershell
@@ -74,7 +74,7 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 | **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
 | **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
 | **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
-| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance, Texture Detail -2, close browsers/overlays |
+| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | leave `stream_budget` unset (auto: 2400; below about 2200 the game misses roads and faces and may crash, #3080) | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
@@ -91,12 +91,20 @@ your controller, keyboard, and mouse will immediately work!
 
 Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 
+#### Startup timings
+
+From the package folder, run `bin\larp.exe startup-report` to print a shareable timeline. Under Wine/Proton, invoke the same subcommand with your usual Wine runner from the folder containing `logs/play.log`. The command does not start the game. It finds the newest `logs/play.log` in the usual locations and displays the selected path separately on stderr. Use `--log FILE` for an archived log or a custom launcher directory.
+
+Timings start at the first timestamped line, not at process launch. The queue marker records when earlier pipelines finished being queued, not when pipeline work started. Time after menu input is released can include waiting for the player; the report shows any separately recorded pipeline wait during render setup.
+
+The report includes the build, runtime, console profile, hardware model and memory when the log provides them, but does not include launch arguments, the full environment or raw log lines. The first 3D sample is the first periodic frame report after render setup averaging at least 500 draws per frame. It includes FPS and estimated GPU activity when available. It is a heuristic, **not** the first visible frame of the world. Missing milestones are not inferred, and an incomplete log is not reported as a crash.
+
 ---
 
 ## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
 
 - **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
-- **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
+- **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`. A folder whose name has a `;` or `#` goes in double quotes (`pipeline_cache_dir = "D:\My #1 games\pipelines"`); unquoted, a `;` or `#` starts a comment.
 - **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
 - **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
 
@@ -104,27 +112,23 @@ Right after the counter reaches 100%, the title lands on its idle screen, which 
 
 ## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Larp)
 
-Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because they all use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
-
-1. **Close the game completely.**
-2. Open your source save directory:
+1. Close the game. Find the source profile containing **both** `saves\` and `storage\`. If either folder is missing, stop before moving anything at the destination. Keep the source intact. Common source locations include
    - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
    - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
-3. Copy **both** the **`saves`** folder and the **`storage`** folder.
-4. Paste both folders into the active data directory's `7952987A` folder:
-   - **Bundled-launcher example** (`series-s.cmd` / `series-x.cmd`): `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`, because those launchers set `LARP_DATA_DIR` to the package's `data` folder.
-   - **Custom launcher / custom data directory**: `<data_dir>\7952987A\saves\` and `<data_dir>\7952987A\storage\`, where `<data_dir>` is the effective `LARP_DATA_DIR` value. Run `larp.exe config` in the same environment to see it.
+   - If an earlier copy created `7952987A\7952987A\saves\`, the inner `7952987A\` is a separate profile. Choose it as the source only if it contains the saves you want and both folders are present.
+2. Locate the destination profile using the launcher you normally use.
+   - With the packaged Windows `series-s.cmd` or `series-x.cmd`, open `data\7952987A\` in the `Larp\` folder containing that launcher. If the launcher prints a `log:` path ending in `logs\play.log`, the folder containing `logs` is the package root.
+   - With a custom launcher, run `larp.exe config` in its environment and open `7952987A\` under the reported `data_dir`.
+3. If both paths name the same profile, stop here. If the destination already contains `saves\` or `storage\`, move those destination folders to a new backup folder outside both profiles. Leave the destination’s other files in place.
+4. Create the destination `7952987A\` folder if needed. Once neither destination folder exists, copy `saves\` and `storage\` from the chosen source directly into the destination. For a nested source, this copies both folders up one level and leaves the originals intact. Wait for both copies to finish without errors before starting the game. If either copy fails, keep the game closed and move the partial copies aside before retrying or restoring the backup.
 
-
-
-> [!IMPORTANT]
-> If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Larp\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
+A folder merge can leave two versions of the same save slot together. LARP opens the highest complete numbered version and can remove older versions, including the one just copied. To restore the backup, close the game, move the imported folders aside, and return the backed-up folders to the destination profile.
 
 ---
 
 ## 5. Using `larp` Inside AmericasLauncher (Optional)
 
-Larp does not require an external launcher, but if you want to build and launch this fork from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
+Larp does not require an external launcher, but if you want to build and launch LarpCity from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
 
 1. Close **AmericasLauncher**.
 2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
@@ -132,8 +136,8 @@ Larp does not require an external launcher, but if you want to build and launch 
    ```json
    {
      "id": "larp",
-     "name": "Larp (Enhanced)",
-     "gitUrl": "https://github.com/gamingwithhomie/larp.git",
+     "name": "LarpCity",
+     "gitUrl": "https://github.com/larpcity/larp.git",
      "dependencies": [
        { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
        { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
@@ -144,11 +148,12 @@ Larp does not require an external launcher, but if you want to build and launch 
      ],
      "exe": "target\\release\\larp.exe",
      "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "Community Enhanced Larp fork.",
+     "notes": "LarpCity build of larp (github.com/larpcity/larp). Not CNF's original larp or another fork.",
      "recommended": {}
    }
    ```
-4. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
+4. To skip the intro video as the package's `series-x.cmd` / `series-s.cmd` do, end `launchArgs` with ` -- -skipToIIS`: `"launchArgs": "run \"{gameExe}\" --execute -- -skipToIIS"` (everything after `--` goes to the game). Leave it out to keep the intro.
+5. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
 
 ---
 
@@ -189,3 +194,17 @@ On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables larp's built-i
 On some setups an external unlocker stays at 2x even when a higher multiplier is asked for — for example an RTX 30-series card when the title is not on NVIDIA's list. That cap comes from the unlocker / DLSS-G, not from a larp switch. On RTX 20/30, an external unlocker's NGX detours can also make larp's DLSS Super Resolution fail with `0xBAD00004` while Streamline frame generation still works (#818, #1080); a warning is logged.
 
 `LARP_FG_BACKEND` also accepts `sl` as a synonym of `streamline`.
+
+---
+
+## 7. Using `larp` With larp Launcher (Optional)
+
+Larp does not need a launcher. If you prefer a GUI, **[larp Launcher](https://github.com/jonathansigg/larp-launcher)** (unofficial community tool, GPL-3.0, Windows; by `@jonathansigg`) sets up and runs this repository's builds:
+
+1. Get `larp-launcher.exe` from the [launcher's releases page](https://github.com/jonathansigg/larp-launcher/releases) and check it against the `larp-launcher.exe.sha256` file published next to it (`Get-FileHash .\larp-launcher.exe -Algorithm SHA256`). The exe and its `.sha256` file come from the same third-party release, so a match only shows that the download is complete and unaltered relative to that release; it does not independently authenticate the publisher. It is a **third-party, unsigned** binary from a personal account, not published or reviewed by the larp project, so Windows SmartScreen may warn. It is portable and updates itself from the same releases (each update is checked against its `.sha256` file before it replaces the exe, the same consistency check with the same limit); the source and the release workflow that builds it are public in that repository.
+2. On **Source**, pick a **Release** (checksum-checked) or **Branch** to build `github.com/larpcity/larp` locally; missing Git / Rust / MSVC Build Tools can be installed from there via winget. Extra branches (for example from forks) can be merged into the build.
+3. Point it to your game folder, choose **Series X** or **Series S** on **Start**, and press **PLAY**. It runs `larp.exe run "<game exe>" --execute` like the package's `series-x.cmd` / `series-s.cmd` (with `-skipToIIS` unless you want the intro) and sets `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_CACHE_DIR` and `LARP_DATA_DIR` from the `Larp\` folder layout.
+
+According to the launcher project's own documentation, it also edits `settings.ini` and `controls.ini` with larp's own defaults shown, backs up `data\<title>\saves` **and** `storage` together (zip, a folder, or your own Google Drive; see the save warning in section 4), manages `mods\` and VISE, reads `logs\play.log` for frame-time and pipeline hints, can build a debug zip for bug reports here, and never ships or downloads game files. The larp project has not audited the launcher and has not independently verified these statements, including the self-update check described in step 1.
+
+Problems with the launcher itself go to its [issues](https://github.com/jonathansigg/larp-launcher/issues), not here.

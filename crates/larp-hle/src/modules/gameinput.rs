@@ -251,6 +251,58 @@ impl PadState {
     }
 }
 
+/// The kind of device the player used last, for prompts that follow it
+/// (`LARP_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button or a mouse movement.
+    KeyboardMouse,
+    /// A host pad read through XInput or SDL, which do not say what it is.
+    Pad,
+    /// A DualSense or DualShock 4 read over native HID.
+    PlayStationPad,
+}
+
+/// [`LastInput`] as a number; 0 until anything is used.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any is used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+        assert_eq!(LastInput::from_code(input.code()), Some(input));
+    }
+    assert_eq!(LastInput::from_code(0), None);
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -351,6 +403,9 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        if pad.pressed() {
+            note_input(LastInput::Pad);
+        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -440,16 +495,40 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// Diagnostics: F7 captures the next frame with its targets
+/// The diagnostics keys: F7 (frame capture), F8 (pass recorder).
+#[cfg(any(test, feature = "diagnostics"))]
+const RECORD_KEYS: [u8; 2] = [0x76, 0x77];
+
+/// The keys left once the diagnostics keys in use (`taken`, in the order
+/// of [`RECORD_KEYS`]) are taken out.
+#[cfg(any(test, feature = "diagnostics"))]
+fn without_record_keys(mut keys: Vec<KeyState>, taken: [bool; 2]) -> Vec<KeyState> {
+    keys.retain(|k| !RECORD_KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
+    keys
+}
+
+/// Which diagnostics keys are in use, in the order of [`RECORD_KEYS`]:
+/// F7 while frames are captured, F8 while the pass recorder is on.
+#[cfg(any(test, feature = "diagnostics"))]
+fn record_keys_taken() -> [bool; 2] {
+    #[cfg(feature = "diagnostics")]
+    let recorder = larp_gpu::passrec::on();
+    #[cfg(not(feature = "diagnostics"))]
+    let recorder = false;
+    [larp_gpu::capture::on(), recorder]
+}
+
+/// Diagnostics: F7, while frames are captured (`LARP_CAPTURE`,
+/// `larp_gpu::capture::on`), captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
-/// title is not given a key taken here.
+/// title and the settings menu are not given a key taken here; a key not
+/// in use stays theirs (F7 also switches the first-person view).
 #[cfg(feature = "diagnostics")]
-fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const KEYS: [u8; 2] = [0x76, 0x77];
+fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
-    for (i, key) in KEYS.into_iter().enumerate() {
+    let taken = record_keys_taken();
+    for (i, key) in RECORD_KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
         }
@@ -462,8 +541,7 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
             }
         }
     }
-    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
-    keys
+    without_record_keys(keys, taken)
 }
 
 /// Extracts the settings-menu action bitmask, digital gamepad button bitmask
@@ -595,14 +673,26 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert_eq!((held_past, btns_past), (menu::RIGHT, 0));
     assert!(!sw.active(held_past, btns_past, &vks_past, t1));
 
-    // Even if the stick was deflected past 0.5 at the moment of close, the
-    // swallow still clears cleanly at SWALLOW_MAX.
-    let held_past_close = PadState { buttons: B, left_x: 0.55, ..Default::default() };
-    let (h, b, v) = menu_poll_state(&[Some(held_past_close), None, None, None], &[]);
-    assert_eq!((h, b), (menu::BACK | menu::RIGHT, B));
+    // The same stick direction on both sides of closing F10 must not extend
+    // the block once the digital closer releases (#3646).
+    let held_left = PadState { left_x: -0.55, ..Default::default() };
+    let pads_left = [Some(held_left), None, None, None];
+    let (left, buttons, keys) = menu_poll_state(&pads_left, &[]);
+    assert_eq!((left, buttons), (menu::LEFT, 0));
+    let closing = PadState { buttons: B, ..held_left };
+    let (h, b, v) = menu_poll_state(&[Some(closing), None, None, None], &[]);
     let sw_deflected = menu::Swallow::start(h, b, &v, t0);
-    assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
-    assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
+    assert!(sw_deflected.active(h, b, &v, t1));
+    assert!(!sw_deflected.active(left, buttons, &keys, t1));
+
+    // A real D-pad or keyboard Left still blocks until it releases, even
+    // when the stick keeps producing that same menu action.
+    let dpad = menu::Swallow::start(menu::LEFT, LEFT, &[], t0);
+    assert!(dpad.active(left, LEFT, &[], t1));
+    assert!(!dpad.active(left, 0, &[], t1));
+    let arrow = menu::Swallow::start(menu::LEFT, 0, &[0x25], t0);
+    assert!(arrow.active(left, 0, &[0x25], t1));
+    assert!(!arrow.active(left, 0, &[], t1));
 
     // Controller close chord (View+Menu) with analog drift stays swallowed
     // across a slow (~1 s) hold while either chord button is held, then
@@ -621,6 +711,33 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(sw_chord.active(mh, mb, &mv, at_1s));
     assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
+}
+
+#[cfg(test)]
+#[test]
+fn f7_switches_first_person_unless_frame_capture_is_on() {
+    use crate::settings as menu;
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let first_person = |keys: Vec<KeyState>| menu_poll_state(&[None; PADS], &keys).0 & menu::FIRST_PERSON;
+    // No capture folder, recorder off: F7 and F8 are left alone, and F7
+    // reaches the first-person switch.
+    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [false, false]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76, 0x77, b'W']);
+    assert_eq!(first_person(kept), menu::FIRST_PERSON);
+    // Capturing: F7 is the capture key's alone.
+    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [true, false]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x77, b'W']);
+    assert_eq!(first_person(kept), 0);
+    // Recorder on: only F8 is taken.
+    let kept = without_record_keys(vec![key(0x76), key(0x77)], [false, true]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76]);
+    // What record_keys takes: F7 only with a capture folder, so with
+    // LARP_CAPTURE unset (as in CI) F7 reaches the first-person switch.
+    let capturing = std::env::var_os("LARP_CAPTURE").is_some();
+    assert_eq!(record_keys_taken()[0], capturing);
+    if !capturing {
+        assert_eq!(first_person(without_record_keys(vec![key(0x76)], record_keys_taken())), menu::FIRST_PERSON);
+    }
 }
 
 #[repr(C)]
@@ -1006,6 +1123,9 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
+        if !keys.is_empty() {
+            note_input(LastInput::KeyboardMouse);
+        }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
@@ -1079,16 +1199,44 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: pads from SDL when it starts, else from XInput and,
+/// unless `LARP_DUALSENSE=0`, PlayStation pads over HID; the keyboard either
+/// way.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            let hid = playstation::mode() != playstation::Mode::Off;
+            tracing::warn!("{}", no_sdl_note(hid, &why));
             Box::new(host::Host::default())
         }
     }
+}
+
+/// The log line when SDL does not start, saying which pads larp's own backend
+/// reads: XInput's, and DualShock 4 / DualSense over HID when `hid`.
+fn no_sdl_note(hid: bool, why: &str) -> String {
+    if hid {
+        format!("host pads: from XInput, and DualShock 4 / DualSense over HID: {why}")
+    } else {
+        format!(
+            "host pads: from XInput only (LARP_DUALSENSE=0 turns off DualShock 4 / DualSense over HID): {why}"
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
+    let on = no_sdl_note(true, "SDL3.dll not loaded from X");
+    assert_eq!(
+        on,
+        "host pads: from XInput, and DualShock 4 / DualSense over HID: SDL3.dll not loaded from X"
+    );
+    let off = no_sdl_note(false, "SDL3.dll not loaded from X");
+    assert!(off.starts_with("host pads: from XInput only"));
+    assert!(off.contains("LARP_DUALSENSE=0"));
+    assert!(off.ends_with(": SDL3.dll not loaded from X"));
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
@@ -1821,6 +1969,9 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                if ps_pad.pressed() {
+                    note_input(LastInput::PlayStationPad);
+                }
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);
