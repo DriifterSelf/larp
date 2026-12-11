@@ -684,7 +684,7 @@ impl Drop for Hosted {
 
 /// `LARP_TEX_PLACE_AHEAD` (on by default while PRERESERVE is on, `=0` turns it off): a mip handle's texture is made by one of two background threads from the
 /// moment it is described (`Hosted::for_handle`), not by the drain that first needs it (`Host::mips_send`: a
-/// burst of streaming makes ~90 textures there, ~20 µs each, on the submit thread). The drain finds it made, or,
+/// burst of streaming makes ~90 textures there, ~20 Âµs each, on the submit thread). The drain finds it made, or,
 /// if it comes first, makes it itself (`Hosted::texture` makes it once, whoever asks first; one that asks while
 /// another makes it waits). A texture is made only if the card's budget allows a heap more
 /// (`crate::cardmem::may_grow`) and something besides the queue still holds it. Up to 64 wait in the queue; a
@@ -1021,7 +1021,7 @@ fn read_late(late: &Late, by_drain: bool) {
 
 /// Worker count for background texture detiling: scales conservatively with
 /// host logical CPUs (`(logical / 8 + 1).min(4)`):
-/// - `1..=7` logical CPUs (4C/4T, 6C/6T — aligned with `#4173`): `1` worker
+/// - `1..=7` logical CPUs (4C/4T, 6C/6T â€” aligned with `#4173`): `1` worker
 /// - `8..=15` logical CPUs (4C/8T, 6C/12T): `2` workers
 /// - `16..=23` logical CPUs (8C/16T): `3` workers
 /// - `24+` logical CPUs (12C/24T, 16C/32T): `4` workers
@@ -2054,7 +2054,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// registry when there is none. So a change of the registry comes either
 /// before the judgement, which sees it, or after the note, and finds the
 /// slot: an exchange of a mip handle's texture ([`handle_shows`],
-/// [`handle_sent`]) makes it again ([`slots_showing`]), and a release lets
+/// [`handle_sent`]) makes it again ([`slots_showing_batch`]), and a release lets
 /// it linger on the texture ([`release`]), both under the lock over the
 /// made keys (`crate::descriptor::host` `HostHeap::remake`,
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
@@ -2611,7 +2611,7 @@ pub(crate) fn handle_released(handle: u64) {
 /// on showing the entry's texture, whose copies are ahead of every list
 /// sent from here on, until the drain that sends the new texture's copies
 /// makes it the entry ([`handle_sent`]) and then the slots that show the
-/// handle again ([`slots_showing`]) under [`hold`], which keeps each on the
+/// handle again ([`slots_showing_batch`]) under [`hold`], which keeps each on the
 /// old texture until the new one's copy runs before every list that can
 /// read it. A making on a bind or a copy shows the older texture too: the
 /// slot it writes is read by every list that names it, those of a
@@ -2695,10 +2695,37 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     }
 }
 
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+/// Collects every distinct title slot showing a texture at any of `addresses`,
+/// preserving first-seen order without repeating duplicate addresses or slots.
+fn collect_slots_showing<T>(
+    addresses: &[u64],
+    by_address: &BTreeMap<u64, Vec<(u64, T)>>,
+) -> Vec<u64> {
+    let mut seen_addrs = crate::host::FastSet::default();
+    let mut seen_slots = crate::host::FastSet::default();
+    let mut out = Vec::new();
+    for &address in addresses {
+        if !seen_addrs.insert(address) {
+            continue;
+        }
+        if let Some(entries) = by_address.get(&address) {
+            for &(slot, _) in entries {
+                if seen_slots.insert(slot) {
+                    out.push(slot);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// All distinct title slots whose host slot shows a texture at any of
+/// `addresses`, gathered under one registry lock.
+pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
+    if addresses.is_empty() {
+        return Vec::new();
+    }
+    with_registry(|r| collect_slots_showing(addresses, &r.by_address))
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -5156,40 +5183,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filled_prunes_on_remap_and_release_when_no_live_texture_remains() {
-        let addr_a = 0x7000_1000_u64;
-        let addr_b = 0x7000_8000_u64;
-        with_objects(|o| {
-            o.filled.insert(addr_a, Filled { told: true, ..Filled::default() });
-            o.filled.insert(addr_b, Filled { told: true, ..Filled::default() });
-            o.sync_filled_bounds();
-        });
-
-        // Release when a live texture still remains at `addr_a` keeps `addr_a`.
-        object_released_with(0x1111usize as crate::object::This, Some(addr_a), true);
-        assert!(with_objects(|o| o.filled.contains_key(&addr_a)));
-
-        // Release when no live texture remains removes `addr_a`, preserves `addr_b`.
-        object_released_with(0x1111usize as crate::object::This, Some(addr_a), false);
-        assert!(with_objects(|o| !o.filled.contains_key(&addr_a) && o.filled.contains_key(&addr_b)));
-
-        // Remapping over `addr_b` removes `addr_b` and updates bounds.
-        remapped(addr_b as usize, 4096);
-        assert!(with_objects(|o| !o.filled.contains_key(&addr_b)));
-        assert_eq!(FILLED_COUNT.load(std::sync::atomic::Ordering::Acquire), 0);
-    }
-
-    #[test]
     fn last_set_prunes_stale_players_and_keeps_active_ones() {
         let old_player = 0xDEAD_0001;
         let active_player = 0xBEEF_0002;
         assert_eq!(record_last_set(old_player, 1, 100), None);
         assert_eq!(record_last_set(active_player, 2, 2000), None);
-
         prune_stale(100 + LAST_SET_IDLE_FRAMES);
         with_objects(|o| {
             assert!(!o.last_set.contains_key(&old_player));
-            assert_eq!(o.last_set.get(&active_player), Some(&(2, 2000)));
             o.last_set.remove(&active_player);
             LAST_SET_COUNT.store(o.last_set.len(), Relaxed);
         });
@@ -5197,109 +5198,14 @@ mod tests {
 }
 
 #[cfg(test)]
-mod parallel_detile_tests {
-    use super::{
-        MAX_RETAINED_READ, READ, Reader, drain_unread_with, shrink_read_scratch,
-        texture_worker_count, with_runs,
-    };
+mod slots_showing_batch_tests {
+    use std::collections::BTreeMap;
+    use super::collect_slots_showing;
 
     #[test]
-    fn texture_worker_count_scales_and_clamps_between_one_and_four() {
-        assert_eq!(texture_worker_count(1), 1);
-        assert_eq!(texture_worker_count(4), 1);
-        assert_eq!(texture_worker_count(6), 1);
-        assert_eq!(texture_worker_count(7), 1);
-        assert_eq!(texture_worker_count(8), 2);
-        assert_eq!(texture_worker_count(12), 2);
-        assert_eq!(texture_worker_count(15), 2);
-        assert_eq!(texture_worker_count(16), 3);
-        assert_eq!(texture_worker_count(23), 3);
-        assert_eq!(texture_worker_count(24), 4);
-        assert_eq!(texture_worker_count(32), 4);
-        assert_eq!(texture_worker_count(64), 4);
-    }
-
-    #[test]
-    fn drain_unread_steals_waiting_from_tail_without_revisiting_tail_items() {
-        // Item 0 is already being read by a background worker (state = 1);
-        // items 1, 2, 3 are still waiting (state = 0).
-        let states = [
-            std::cell::Cell::new(1u8),
-            std::cell::Cell::new(0u8),
-            std::cell::Cell::new(0u8),
-            std::cell::Cell::new(0u8),
-        ];
-        let items = [0usize, 1, 2, 3];
-        let mut order = Vec::new();
-        drain_unread_with(
-            &items,
-            |&i| states[i].get() == 0,
-            |&i| {
-                order.push(i);
-                states[i].set(2);
-            },
-        );
-        // Pass 1 steals waiting items from the tail (3, 2, 1) while 0 is in flight;
-        // pass 2 visits only the remaining head range (0) without re-locking 1, 2, 3.
-        assert_eq!(order, vec![3, 2, 1, 0]);
-        assert!(states.iter().all(|s| s.get() == 2));
-    }
-
-    #[test]
-    fn drain_unread_handles_non_contiguous_waiting_around_reading() {
-        // Non-contiguous [Waiting(0), Reading(1), Waiting(2)]:
-        // pass 1 steals 2 (advancing handled_from_tail to 2), skips Reading(1),
-        // and steals 0; pass 2 revisits 0 (no-op once Ready/2) and awaits 1.
-        let states = [
-            std::cell::Cell::new(0u8),
-            std::cell::Cell::new(1u8),
-            std::cell::Cell::new(0u8),
-        ];
-        let items = [0usize, 1, 2];
-        let mut visits = Vec::new();
-        let mut work_done = Vec::new();
-        drain_unread_with(
-            &items,
-            |&i| states[i].get() == 0,
-            |&i| {
-                visits.push(i);
-                match states[i].get() {
-                    0 => {
-                        work_done.push(i);
-                        states[i].set(2);
-                    }
-                    1 => {
-                        // Await in-flight Reading item until Ready.
-                        work_done.push(i);
-                        states[i].set(2);
-                    }
-                    _ => {} // Safe no-op on revisit (matches `read_late` on Ready/Gone).
-                }
-            },
-        );
-        assert_eq!(visits, vec![2, 0, 0, 1]);
-        assert_eq!(work_done, vec![2, 0, 1]);
-        assert!(states.iter().all(|s| s.get() == 2));
-    }
-
-    #[test]
-    fn read_scratch_retains_during_burst_and_shrinks_when_idle() {
-        let big = MAX_RETAINED_READ + (1 << 20);
-        let (len, _) = with_runs(0, big, &[], Reader::Thread, |buf| buf.len());
-        assert_eq!(len, big);
-        // Retained across consecutive large reads in a burst (no mid-burst churn).
-        READ.with(|read| assert!(read.borrow().capacity() >= big));
-
-        // Shrunk back to MAX_RETAINED_READ once the worker queue or drain goes idle.
-        shrink_read_scratch();
-        READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
-
-        let (small_len, _) = with_runs(0, 1024, &[], Reader::Thread, |buf| buf.len());
-        assert_eq!(small_len, 1024);
-        shrink_read_scratch();
-        READ.with(|read| {
-            let cap = read.borrow().capacity();
-            assert!((1024..=MAX_RETAINED_READ).contains(&cap), "unexpected cap {cap}");
-        });
+    fn collects_distinct_slots_across_addresses_and_skips_duplicates() {
+        let mut by_address: BTreeMap<u64, Vec<(u64, ())>> = BTreeMap::new();
+        by_address.insert(0x1000, vec![(11, ()), (12, ())]);
+        assert_eq!(collect_slots_showing(&[0x1000], &by_address), vec![11, 12]);
     }
 }

@@ -330,7 +330,7 @@ impl Drs {
         if !same_profile {
             eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
         }
-        Ok((bytes.map(|b| b >> 20), same_profile))
+        Ok((bytes.map(heap_mib), same_profile))
     }
 
     fn profile_name(&self, handle: Handle) -> Result<String> {
@@ -417,9 +417,31 @@ impl Drop for Drs {
     }
 }
 
+/// Bytes to MiB, rounded to nearest, so a heap the driver reports at a size
+/// that is not a whole MiB shows the closest MiB instead of a truncated one.
+fn heap_mib(bytes: u32) -> u32 {
+    // u32 bytes + half a MiB cannot overflow u64; the result fits u32.
+    // Nearest-rounding can move a non-MiB-granular size across a whole MiB
+    // (1023.5 -> 1024); driver DRS sizes are MiB-granular in practice, so
+    // this is informational only.
+    (((bytes as u64) + (1 << 19)) >> 20) as u32
+}
+
 fn describe(value: Option<u32>) -> String {
     match value {
-        Some(bytes) => format!("{} MiB (0x{bytes:08X})", bytes >> 20),
+        Some(bytes) if bytes % (1 << 20) == 0 => {
+            format!("{} MiB (0x{bytes:08X})", bytes >> 20)
+        }
+        Some(bytes) => {
+            // 2 decimals, trailing zeros trimmed: a driver value one byte off
+            // a round MiB shows "1.75", not 17 digits of f64 noise.
+            let mib = bytes as f64 / (1u64 << 20) as f64;
+            let text = format!("{mib:.2}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned();
+            format!("{text} MiB (0x{bytes:08X})")
+        }
         None => "not set (the driver's 512 MiB)".to_owned(),
     }
 }
@@ -527,6 +549,27 @@ mod tests {
         let fits = format!("C:\\{}🦀.exe", "a".repeat(2038)); // 2047 UTF-16 units
         assert_eq!(lookup_name(&fits).unwrap(), fits);
         assert!(lookup_name(&format!("{fits}x")).is_err());
+    }
+
+    #[test]
+    fn describe_keeps_whole_mib_reports_byte_identical() {
+        // The only values `larp nv-profile` itself writes (SIZES_MB).
+        assert_eq!(describe(Some(1024 << 20)), "1024 MiB (0x40000000)");
+        assert_eq!(describe(Some(2048 << 20)), "2048 MiB (0x80000000)");
+        assert_eq!(describe(None), "not set (the driver's 512 MiB)");
+    }
+
+    #[test]
+    fn describe_shows_a_fractional_heap_exactly() {
+        // 1_835_008 = 0x1C0000 = 1.75 MiB exactly. Pre-fix this truncated to
+        // "1 MiB (0x001C0000)"; the driver's real size must not be understated.
+        assert_eq!(describe(Some(1_835_008)), "1.75 MiB (0x001C0000)");
+        // One byte off: capped at 2 decimals, not 17 digits of f64 noise.
+        assert_eq!(describe(Some(1_835_009)), "1.75 MiB (0x001C0001)");
+        // The startup advisor's value rounds to nearest MiB, not truncates.
+        assert_eq!(heap_mib(1_835_008), 2);
+        assert_eq!(heap_mib(1024 << 20), 1024);
+        assert_eq!(heap_mib(2048 << 20), 2048);
     }
 
     #[test]

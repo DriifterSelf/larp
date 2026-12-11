@@ -45,10 +45,13 @@ const VERSION: &[u8] = b"warm-manifest-v1";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
+/// [`load`]'s word for a manifest of another identity.
+const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// runtime knobs, logging, stall and crash diagnostics, and this switch
+/// itself.
+const RUNTIME_ONLY: [&str; 19] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,9 +67,35 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_TITLE_WATCHDOG",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do these folders and files, which say where larp keeps or finds
+/// things outside the title's pipelines: its data, the blobs' folder (which
+/// is in the identity as the folder itself), captures, the input script,
+/// controls, and the upscaler, frame generation and pad libraries. Moving
+/// one, or only quoting it differently, changed the hash and kept no
+/// manifest before (the paths themselves are still read by their own code,
+/// with its own rules). Not
+/// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
+/// `LARP_GAME_DIR`, the title itself.
+const PLACES: [&str; 11] = [
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_CAPTURE",
+    "LARP_INPUT_SCRIPT",
+    "LARP_CONTROLS_INI",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_DITTOSR_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_MFG_UNLOCKER_DLL",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +192,7 @@ pub(crate) fn load() {
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::new(), STALE),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -179,6 +208,14 @@ pub(crate) fn load() {
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+    } else if found == STALE {
+        // Every pipeline is then described again (a minute or more): say
+        // so where a release build's log shows it.
+        tracing::info!(
+            ?mode,
+            ms,
+            "pipeline warm manifest: made under another build, driver or another setting a pipeline depends on; not used, written anew"
+        );
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -507,8 +544,8 @@ fn exe_hash() -> io::Result<[u8; 32]> {
     Ok(*hash.finalize().as_bytes())
 }
 
-/// The loaded module `name`: its path, size and modification time, or that
-/// it is not loaded.
+/// The loaded module `name`: its path and the bytes of its file, or that it
+/// is not loaded.
 fn module(name: &str) -> Vec<u8> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -532,15 +569,26 @@ fn module(name: &str) -> Vec<u8> {
     let path = PathBuf::from(OsString::from_wide(path));
     out.extend_from_slice(b": ");
     out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            out.extend_from_slice(&meta.len().to_le_bytes());
-            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            out.extend_from_slice(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
+    match module_bytes(&path) {
+        Ok(identity) => {
+            out.push(1);
+            out.extend_from_slice(&identity);
         }
-        Err(e) => out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes()),
+        Err(e) => {
+            out.push(0);
+            out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
+        }
     }
     out
+}
+
+/// The bytes of the file at `path`, hashed: a replaced module changes this
+/// even when its size and modification time are put back.
+fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut file)?;
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
@@ -548,6 +596,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -587,6 +636,34 @@ mod tests {
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
         assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
         assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+    }
+
+    #[test]
+    fn a_module_is_identified_by_its_bytes() {
+        // A replaced module with the same size and time must change this.
+        let dir = std::env::temp_dir().join(format!("larp-module-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("module.dll");
+        std::fs::write(&path, b"abcd").unwrap();
+        let first = module_bytes(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, b"abce").unwrap();
+        // The point of the test: the bytes change, the size and the time do
+        // not, so the old path/size/mtime identity would not see it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        let second = module_bytes(&path).unwrap();
+        assert_ne!(first, second);
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(first, module_bytes(&path).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -648,6 +725,31 @@ mod tests {
         }
     }
 
+    /// The stall, stack-dump and watchdog switches only change what a run
+    /// reports or whether the title's watchdog may end it, so turning one on
+    /// for a diagnostic run keeps the normal run's manifest, and the other
+    /// way round. A description input still changes the identity.
+    #[test]
+    fn diagnostic_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_STALL_S", "20"),
+            ("LARP_STALL_S", "0"),
+            ("LARP_STACKS", "10,60"),
+            ("LARP_STACKS_AT_KILL", "1"),
+            ("LARP_TITLE_WATCHDOG", "0"),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
     /// No runtime knob, by name or prefix, leaves out of the identity a
     /// variable a blob's name follows from: the translator's switches, the
     /// shader replacements, or the blobs' own switch.
@@ -661,6 +763,37 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+        for place in PLACES {
+            assert!(!affects_blobs(OsStr::new(place)), "{place}");
+        }
+        // Whole names only: a longer name that starts with one still counts.
+        assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
+        assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
+    }
+
+    /// A run with its data, captures and input script somewhere else (as a
+    /// test harness or a second install does) keeps the manifest.
+    #[test]
+    fn moving_larps_own_folders_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut moved = base.clone();
+        moved.env.extend(blob_env(
+            [
+                ("LARP_DATA_DIR", "D:\\runs\\a\\data"),
+                ("LARP_CAPTURE", "\"D:\\runs\\a\\cap\""),
+                ("LARP_INPUT_SCRIPT", "0:A;3:A"),
+                ("LARP_DLSS_PATH", "D:\\dlss"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        let entries = decode(&bytes, &moved.identity()).expect("a folder invalidated the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        // A shader replacement folder still does.
+        let mut replaced = base.clone();
+        replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
+        assert!(decode(&bytes, &replaced.identity()).is_none());
     }
 
     fn name(n: u8) -> [u8; 16] {

@@ -2,7 +2,134 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Installs the native fence wait on the supported retail build unless disabled via LARP_OPT_FENCE_WAIT=0.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !larp_hle::opt_fence_wait() {
+        return;
+    }
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: fence wait is unavailable for this build");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour`. `fence::set()`
+/// wakes waiters immediately via `WakeByAddressAll`, so this ceiling only
+/// bounds recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
+/// wakeups on every 16-35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object has an address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe {
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+                tracing::info!(
+                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -41,19 +168,26 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 
 /// Whether the title is in its mode without an audio output, as the last
 /// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AUDIO_NO_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+fn should_report_audio_change(last: &AtomicBool, no_output: bool, ending: bool) -> bool {
+    let was = last.swap(no_output, Ordering::Relaxed);
+    was != no_output && !ending
+}
 
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
 /// gives up on an audio output, and when it has one again after that.
 unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if !should_report_audio_change(&AUDIO_NO_OUTPUT, on, larp_hle::modules::lifecycle::title_ending()) {
+        return;
+    }
+    if on {
         tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
         );
-    } else if !on && was {
+    } else {
         tracing::info!("audio: the title has an output again");
     }
 }
@@ -339,6 +473,12 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
     }
+
+    #[test]
+    fn ui_pool_for_3840x1200_keeps_the_authored_and_virtual_hud_layouts() {
+        assert_eq!(ui_pool_bytes_for(3840, 1200), 102 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((6912, 2160), (3840, 1200)), 154 << 20);
+    }
 }
 
 /// The write-combined heap's size given to the title in place of the
@@ -534,10 +674,10 @@ type LockFn = unsafe extern "system" fn(usize);
 /// Says once what the allocator's globals hold: the node array's capacity,
 /// the free-range watermark and the two reserved list heads, and whether the
 /// heads are the init's adjacent top pair (values `capacity-2`/`capacity-1`,
-/// one apart, as the init at `+0x5BA9270` sets them — the globals themselves
+/// one apart, as the init at `+0x5BA9270` sets them â€” the globals themselves
 /// sit two bytes apart, `0x908f030`/`0x908f032`). That is what makes the
 /// free-node patch's `jbe` exactly the out-of-range half rather than a
-/// guess (issue #395, S2 §2.2).
+/// guess (issue #395, S2 Â§2.2).
 fn range_geometry_once() {
     if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
         return;
@@ -2189,8 +2329,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`larp_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`larp_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2215,7 +2355,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`larp_hle::cardmem::band_drop`).
+    band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -3019,11 +3161,14 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use larp_game::hooks::Function;
 
-    use super::{install_population_group, map_upscaler_mode};
+    use super::{
+        FENCE_WAIT_TIMEOUT_MS, fence_reached, install_population_group, map_upscaler_mode,
+        should_report_audio_change,
+    };
 
     #[test]
     fn install_population_group_requires_every_detour_in_group() {
@@ -3036,6 +3181,35 @@ mod tests {
         assert!(install_population_group(&specs, |_, _, _, _| true));
         assert!(!install_population_group(&specs, |name, _, _, _| name != "b"));
         assert!(!install_population_group(&specs, |_, _, _, _| false));
+    }
+
+    #[test]
+    fn fence_wait_uses_the_titles_wrapping_comparison() {
+        assert!(fence_reached(42, 42));
+        assert!(!fence_reached(41, 42));
+        assert!(fence_reached(1, u64::MAX - 1));
+        assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
+        const {
+            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
+            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
+        }
+    }
+
+    #[test]
+    fn audio_output_changes_during_play_are_reported_once_and_shutdown_is_quiet() {
+        let no_output = AtomicBool::new(false);
+        assert!(!should_report_audio_change(&no_output, false, false));
+        assert!(should_report_audio_change(&no_output, true, false));
+        assert!(!should_report_audio_change(&no_output, true, false));
+        assert!(should_report_audio_change(&no_output, false, false));
+        assert!(!should_report_audio_change(&no_output, true, true));
+
+        let already_silent = AtomicBool::new(true);
+        assert!(!should_report_audio_change(&already_silent, false, true));
     }
 
     #[test]

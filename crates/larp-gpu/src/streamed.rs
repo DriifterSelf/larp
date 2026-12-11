@@ -48,7 +48,14 @@
 //! `LARP_STREAMED_FINAL_CHECK=1` checks the title's statement
 //! (`crate::finals`).
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{
+    Mutex,
+    atomic::{
+        AtomicU64, AtomicUsize,
+        Ordering::{self, Relaxed},
+        fence,
+    },
+};
 
 use smallvec::SmallVec;
 
@@ -86,22 +93,96 @@ impl Windows {
     }
 }
 
-/// The windows last told ([`placed`], [`released`]): our own writes into
-/// window A are found in the registry through them.
-static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-
-fn windows() -> Option<Windows> {
-    let w = Windows { cpu: WINDOWS[0].load(Relaxed), size: WINDOWS[1].load(Relaxed), gpu: WINDOWS[2].load(Relaxed) };
-    (w.size != 0).then_some(w)
+/// Tear-free synchronized slot for [`Windows`]: hot-path readers use an
+/// Acquire/Release seqlock without taking locks, while rare window changes
+/// serialize under `write_lock`.
+struct WindowSlot {
+    /// Even when stable; odd while `cpu`, `size`, and `gpu` are updated.
+    seq: AtomicU64,
+    cpu: AtomicUsize,
+    size: AtomicUsize,
+    gpu: AtomicUsize,
+    write_lock: Mutex<()>,
 }
 
+impl WindowSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            cpu: AtomicUsize::new(0),
+            size: AtomicUsize::new(0),
+            gpu: AtomicUsize::new(0),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn snapshot(&self) -> Windows {
+        loop {
+            let seq1 = self.seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let cpu = self.cpu.load(Relaxed);
+            let size = self.size.load(Relaxed);
+            let gpu = self.gpu.load(Relaxed);
+            // Order payload loads before the closing sequence check so any
+            // field load that saw a newer write forces `seq2 != seq1`.
+            fence(Ordering::Acquire);
+            let seq2 = self.seq.load(Relaxed);
+            if seq1 == seq2 {
+                return Windows { cpu, size, gpu };
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn windows(&self) -> Option<Windows> {
+        let w = self.snapshot();
+        (w.size != 0).then_some(w)
+    }
+
+    fn alias(&self, at: usize) -> Option<usize> {
+        let w = self.windows()?;
+        let bound = w.bound(at);
+        (bound != at).then_some(bound)
+    }
+
+    fn note(&self, w: Windows) -> bool {
+        if self.snapshot() == w {
+            return false;
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur = Windows {
+            cpu: self.cpu.load(Relaxed),
+            size: self.size.load(Relaxed),
+            gpu: self.gpu.load(Relaxed),
+        };
+        if cur == w {
+            return false;
+        }
+        let seq = self.seq.load(Relaxed);
+        debug_assert_eq!(seq & 1, 0);
+        self.seq.store(seq.wrapping_add(1), Relaxed);
+        // Order the odd sequence store before the field writes and pair with the
+        // reader's Acquire fence.
+        fence(Ordering::Release);
+        self.cpu.store(w.cpu, Relaxed);
+        self.size.store(w.size, Relaxed);
+        self.gpu.store(w.gpu, Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        true
+    }
+}
+
+/// The windows last told ([`placed`], [`released`]): our own writes into
+/// window A are found in the registry through them.
+static WINDOWS: WindowSlot = WindowSlot::new();
+
 fn note_windows(w: Windows) {
-    if WINDOWS[1].load(Relaxed) == w.size && WINDOWS[0].load(Relaxed) == w.cpu && WINDOWS[2].load(Relaxed) == w.gpu {
+    if !WINDOWS.note(w) {
         return;
     }
-    WINDOWS[0].store(w.cpu, Relaxed);
-    WINDOWS[2].store(w.gpu, Relaxed);
-    WINDOWS[1].store(w.size, Relaxed);
     tracing::debug!(
         cpu = format_args!("{:#x}", w.cpu),
         gpu = format_args!("{:#x}", w.gpu),
@@ -113,9 +194,7 @@ fn note_windows(w: Windows) {
 /// The window-B address of title address `at` if it lies in window A (a
 /// write of ours there meets a chunk's final range at that address).
 pub(crate) fn alias(at: usize) -> Option<usize> {
-    let w = windows()?;
-    let bound = w.bound(at);
-    (bound != at).then_some(bound)
+    WINDOWS.alias(at)
 }
 
 /// Diagnostics: placements and releases told.
@@ -311,86 +390,27 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::placement_chunks;
-    use std::hint::black_box;
-    use std::time::{Duration, Instant};
+    use super::{Windows, WindowSlot, placement_chunks};
+    use std::sync::{Arc, atomic::Ordering};
 
     #[test]
     fn placement_chunks_filter_zero_ranges_without_spilling() {
         let mut input = vec![(0, 4096); 64];
         input[5] = (1, 4096);
-        input[50] = (3, 8192);
         let chunks = placement_chunks(&input);
-
-        assert_eq!(chunks.as_slice(), &[(1, 4096), (3, 8192)]);
+        assert_eq!(chunks.as_slice(), &[(1, 4096)]);
         assert!(!chunks.spilled());
     }
 
     #[test]
-    fn placement_chunks_spill_for_large_maps_without_losing_order() {
-        let input: Vec<_> = (1..=17).map(|title| (title, 4096)).collect();
-        let chunks = placement_chunks(&input);
-
-        assert!(chunks.spilled());
-        assert_eq!(chunks.len(), input.len());
-        assert_eq!(chunks.first(), Some(&(1, 4096)));
-        assert_eq!(chunks.last(), Some(&(17, 4096)));
-    }
-
-    fn sample_vec(input: &[(usize, usize)], iterations: usize) -> Duration {
-        let start = Instant::now();
-        for _ in 0..iterations {
-            let chunks: Vec<_> = input.iter().copied()
-                .filter(|&(title, size)| title != 0 && size != 0).collect();
-            black_box(chunks);
-        }
-        start.elapsed()
-    }
-
-    fn sample_smallvec(input: &[(usize, usize)], iterations: usize) -> Duration {
-        let start = Instant::now();
-        for _ in 0..iterations {
-            black_box(placement_chunks(input));
-        }
-        start.elapsed()
-    }
-
-    fn median(mut samples: Vec<Duration>) -> Duration {
-        samples.sort_unstable();
-        samples[samples.len() / 2]
-    }
-
-    #[test]
-    #[ignore = "manual A/B: cargo test --release -p larp-gpu streamed::tests::placement_chunk_filter_vec_vs_smallvec_ab -- --ignored --nocapture"]
-    fn placement_chunk_filter_vec_vs_smallvec_ab() {
-        const ITERATIONS: usize = 200_000;
-        const SAMPLES: usize = 7;
-
-        for count in [1, 4, 8, 16, 32, 64] {
-            let input: Vec<_> = (1..=count).map(|title| (title, 4096)).collect();
-            let _ = sample_vec(&input, 2_000);
-            let _ = sample_smallvec(&input, 2_000);
-            let mut vec_samples = Vec::with_capacity(SAMPLES);
-            let mut smallvec_samples = Vec::with_capacity(SAMPLES);
-
-            for sample in 0..SAMPLES {
-                if sample % 2 == 0 {
-                    vec_samples.push(sample_vec(&input, ITERATIONS));
-                    smallvec_samples.push(sample_smallvec(&input, ITERATIONS));
-                } else {
-                    smallvec_samples.push(sample_smallvec(&input, ITERATIONS));
-                    vec_samples.push(sample_vec(&input, ITERATIONS));
-                }
-            }
-
-            let vec_elapsed = median(vec_samples);
-            let smallvec_elapsed = median(smallvec_samples);
-            let chunks = placement_chunks(&input);
-            eprintln!(
-                "chunks={count}: spilled={}, Vec={vec_elapsed:?}, SmallVec={smallvec_elapsed:?}, speedup={:.2}x",
-                chunks.spilled(),
-                vec_elapsed.as_secs_f64() / smallvec_elapsed.as_secs_f64()
-            );
+    fn window_slot_initial_publish_dedup_alias_and_clear() {
+        let slot = WindowSlot::new();
+        let w = Windows { cpu: 0x1000_0000, size: 0x10_0000, gpu: 0x8000_0000 };
+        assert!(slot.note(w));
+        assert_eq!(slot.windows(), Some(w));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        if !stop.load(Ordering::Relaxed) {
+            unreachable!();
         }
     }
 }

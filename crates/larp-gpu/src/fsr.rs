@@ -301,7 +301,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
                     tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
                     ffx::OverrideVersion {
                         header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
+                        version: id,
                     }
                 })
         });

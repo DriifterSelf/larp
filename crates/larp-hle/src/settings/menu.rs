@@ -71,7 +71,9 @@ impl Swallow {
     }
 
     fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
-        (held & self.actions) != 0
+        // Directions also come from the analog stick. Physical D-pad buttons
+        // and arrow keys are already tracked by their own bits and key codes.
+        (held & self.actions & !DIRECTIONS) != 0
             || (pad_buttons & self.pad_buttons) != 0
             || self.vks.iter().any(|vk| raw_vks.contains(vk))
     }
@@ -805,8 +807,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     }
 }
 
-/// Changes keyboard driving from either menu style. The hook reads this
-/// preference at title startup, so the row is marked as restart-required.
+/// Changes keyboard driving from either menu style. It applies at once.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
@@ -999,13 +1000,17 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
+/// The tabs' names, as message keys. The Controls tab shares its name with
+/// the new look's (`look.tab.controls`), which every locale translates.
+const PAGE_NAMES: [&str; 3] = [
+    "menu.page.picture",
+    "look.tab.controls",
+    "menu.page.untested",
+];
+
 fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = [
-        larp_core::i18n::text("menu.page.picture"),
-        larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
-        larp_core::i18n::text("menu.page.untested"),
-    ];
+    let page_names = PAGE_NAMES.map(larp_core::i18n::text);
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
@@ -1079,11 +1084,8 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
             larp_core::i18n::text(if mouse::keyboard_driving_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
-            if mouse::keyboard_driving_wanted() == crate::vehicle::keyboard_driving() {
-                "now"
-            } else {
-                "restart"
-            },
+            // (Never "restart": it applies at once, or this build of the title does not have it.)
+            "now",
             larp_core::i18n::text("controls.about.keyboard_driving"),
         ),
         ControlRow::Bind(i) => {
@@ -1231,7 +1233,7 @@ fn show_controls(s: &State) {
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
-fn show(s: &State) {
+fn show(s: &mut State) {
     if !classic(s) && super::look::show(s) {
         return;
     }
@@ -1395,6 +1397,21 @@ fn show_classic(s: &State) {
 }
 
 #[cfg(test)]
+mod page_name_tests {
+    use super::PAGE_NAMES;
+
+    #[test]
+    fn every_tab_name_is_a_message_the_locales_have() {
+        for key in PAGE_NAMES {
+            assert!(
+                larp_core::i18n::lookup(key).is_some(),
+                "{key} is in no locale"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod release_tests {
     use super::*;
 
@@ -1525,6 +1542,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _held = super::super::test_globals();
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();

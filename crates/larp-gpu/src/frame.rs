@@ -103,6 +103,49 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The title's frame-rate cap as its settings last had it, in frames a
+/// second (0: none seen, or no cap), and the interval the title last asked
+/// for. Both are read and written only with the clock locked, so that a
+/// change of one is never overwritten by what was computed before it.
+static CAP: AtomicU32 = AtomicU32::new(0);
+static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
+
+/// The interval to pace by: the cap's where there is one, else `asked`.
+/// After a change of the cap in a run, the title goes on asking for the
+/// interval it had (#3556).
+fn paced(asked: Duration, cap: u32) -> Duration {
+    match cap {
+        0 => asked,
+        fps => Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+    }
+}
+
+/// [`paced`] with what is kept; the caller holds the clock's lock.
+fn current_interval() -> Duration {
+    let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
+    paced(asked, CAP.load(Ordering::Relaxed))
+}
+
+/// The title's settings are about to be applied with this cap.
+pub fn set_cap(fps: u32) {
+    let mut clock = clock();
+    if CAP.swap(fps, Ordering::Relaxed) == fps {
+        return;
+    }
+    if let Some(c) = clock.as_mut() {
+        let interval = current_interval();
+        tracing::info!(?interval, "frame interval: the title's new cap");
+        restart(c, interval);
+    }
+}
+
+/// A new interval starts from now, after the last tick handed out.
+fn restart(c: &mut Clock, interval: Duration) {
+    c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    c.start = Instant::now();
+    c.interval = interval;
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -118,9 +161,19 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     REQUESTED_US.store(u64::try_from(interval.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
-    let selected = selected_interval(interval);
-    tracing::info!(?interval, ?selected, "frame interval: requested and selected");
-    start_clock(selected);
+    tracing::info!(?interval, "frame interval: asked by the title");
+    let mut clock = clock();
+    ASKED_NS.store(interval.as_nanos() as u64, Ordering::Relaxed);
+    let interval = selected_interval(current_interval());
+    let c = clock.get_or_insert_with(|| Clock {
+        start: Instant::now(),
+        interval,
+        first: 0,
+    });
+    restart(c, interval);
+    for slot in &LAST_TARGET {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     S_OK
 }
 
@@ -224,7 +277,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: current_interval(),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -314,6 +367,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::cardmem::pressure_tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -392,5 +446,30 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= want, "woke early: {elapsed:?}");
         assert!(elapsed < want + Duration::from_millis(5), "overslept badly: {elapsed:?}");
+    }
+
+    #[test]
+    fn the_cap_paces_in_place_of_a_stale_interval() {
+        let sixtieth = SIXTIETH;
+        assert_eq!(paced(sixtieth, 30), Duration::from_nanos(33_333_333));
+        assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
+        // No cap seen: the title's own.
+        assert_eq!(paced(sixtieth, 0), sixtieth);
+    }
+
+    #[test]
+    fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
+        let interval = || clock().as_ref().map(|c| c.interval);
+        // A cap seen before the clock is made by a wait.
+        set_cap(40);
+        next_tick(ORIGIN);
+        assert_eq!(interval(), Some(Duration::from_millis(25)));
+        // The title asking for another interval does not undo it.
+        set_interval(std::ptr::null_mut(), std::ptr::null_mut(), 33_333, 0, 0);
+        assert_eq!(interval(), Some(Duration::from_millis(25)));
+        // The cap taken away: the title's last interval again.
+        set_cap(0);
+        assert_eq!(interval(), Some(Duration::from_micros(33_333)));
+        *clock() = None;
     }
 }

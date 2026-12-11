@@ -6,6 +6,51 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Smallest number of bytes left in a loose window at a read-only root view
+/// lookup without a size, since the previous memory report.
+pub(crate) struct RootWindowReach(AtomicU64);
+
+pub(crate) static ROOT_WINDOW_REACH: RootWindowReach = RootWindowReach::new();
+
+impl RootWindowReach {
+    const fn new() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+
+    pub(crate) fn note(&self, window: bool, size: u64, left: u64) {
+        if window && size == 0 && left < self.0.load(Relaxed) {
+            self.0.fetch_min(left, Relaxed);
+        }
+    }
+
+    fn take(&self) -> Option<u64> {
+        let least = self.0.swap(u64::MAX, Relaxed);
+        (least != u64::MAX).then_some(least)
+    }
+}
+
+#[cfg(test)]
+mod root_window_tests {
+    use super::RootWindowReach;
+
+    #[test]
+    fn least_reach_only_counts_unsized_window_lookups_in_this_interval() {
+        let reach = RootWindowReach::new();
+        reach.note(false, 0, 4);
+        reach.note(true, 256, 8);
+        assert_eq!(reach.take(), None);
+
+        for left in [4 << 20, 300, 64 << 10] {
+            reach.note(true, 0, left);
+        }
+        assert_eq!(reach.take(), Some(300));
+        assert_eq!(reach.take(), None);
+
+        reach.note(true, 0, 1);
+        assert_eq!(reach.take(), Some(1));
+    }
+}
+
 /// Counters since the last line.
 pub(crate) enum C {
     Submissions,
@@ -875,6 +920,10 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    match ROOT_WINDOW_REACH.take() {
+        Some(left) => tracing::debug!("memory, loose windows: unsized root CBV/SRV lookups had as few as {left} bytes left this interval"),
+        None => tracing::debug!("memory, loose windows: no unsized root CBV/SRV lookups this interval"),
+    }
 }
 
 /// Logs what the title textures' host copies are ([`crate::resource::Census`]):

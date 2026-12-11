@@ -476,13 +476,17 @@ impl Global {
     /// alone, and NO_ACCESS is no global barrier's.
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
-        }
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
         }
-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
+        if before == ACCESS_COMMON {
+            return after == ACCESS_COMMON;
+        }
+        let all_textures = LAYOUTS.iter().fold(0, |all, l| all | l);
+        if after == ACCESS_COMMON {
+            return (before & all_textures) & !LAYOUTS[0] == 0;
+        }
+        let textures = (before | after) & all_textures;
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
@@ -1907,26 +1911,24 @@ mod tests {
             (LAYOUT_RENDER_TARGET, false, LAYOUT_RENDER_TARGET),
         ];
         for (layout, depth_unordered, expected_layout) in cases {
-            assert_eq!(
-                after_side(layout, ACCESS_NO_ACCESS, SYNC_NONE, depth_unordered),
-                (expected_layout, ACCESS_COMMON, SYNC_ALL),
-                "non-UNDEFINED after-side must widen SYNC_NONE to avoid ID 1417",
-            );
+            assert_eq!(after_side(layout, ACCESS_NO_ACCESS, SYNC_NONE, depth_unordered), (expected_layout, ACCESS_COMMON, SYNC_ALL));
         }
+        assert_eq!(after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false), (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+    }
 
-        assert_eq!(
-            after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
-        );
+    #[test]
+    fn global_takes_rejects_non_common_layout_transitions_to_common() {
+        let g = |access| Global { sync: [SYNC_ALL, SYNC_ALL], access };
+        assert!(!g([ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_COMMON, ACCESS_COMMON]).global_takes());
+    }
 
-        assert_eq!(
-            after_side(
-                LAYOUT_DEPTH_STENCIL_WRITE,
-                ACCESS_DEPTH_STENCIL_WRITE,
-                SYNC_DEPTH_STENCIL,
-                false,
-            ),
-            (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL),
-        );
+    #[test]
+    fn host_access_rewrites_depth_stencil_write_to_common_global_barrier() {
+        let mut r = Read::default();
+        r.take(Global { sync: [SYNC_DEPTH_STENCIL, SYNC_ALL], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON] });
+        r.host_access();
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
     }
 }

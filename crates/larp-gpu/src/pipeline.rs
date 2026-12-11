@@ -1158,9 +1158,10 @@ pub(crate) extern "system" fn create_stream(
             return E_INVALIDARG;
         };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: `subobject_end` checked that the 24-byte shader
+            // subobject fits in `desc.stream`, with its `Bytecode` at +8.
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
@@ -1337,9 +1338,28 @@ mod stream_tests {
     use std::sync::{Arc, OnceLock};
 
     use super::{
-        Translated, blobs, classify_program_stores, classify_stores, host, subobject_data_size,
-        subobject_end,
+        PIPELINE_IIDS, StreamDesc, Translated, blobs, classify_program_stores, classify_stores,
+        create_stream, host, release, subobject_data_size, subobject_end,
     };
+
+    #[test]
+    fn create_stream_reads_unaligned_shader_bytecode_without_ub() {
+        #[repr(align(8))]
+        struct Backing([u8; 32]);
+
+        for offset in [1usize, 4usize] {
+            let mut backing = Backing([0u8; 32]);
+            let subobject = &mut backing.0[offset..offset + 24];
+            subobject[0..4].copy_from_slice(&1u32.to_le_bytes());
+
+            let desc = StreamDesc { size: 24, stream: subobject.as_ptr() };
+            let mut out = std::ptr::null();
+            let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out);
+            assert_eq!(hr, 0, "offset {offset}: expected S_OK");
+            assert!(!out.is_null());
+            assert_eq!(release(out), 0);
+        }
+    }
 
     #[test]
     fn stream_subobject_bounds_allow_only_missing_final_padding() {
@@ -1679,7 +1699,7 @@ mod stream_tests {
         let new_plan = t3.elapsed();
         assert_eq!(old_plan_sum, new_plan_sum);
 
-        // 3) blobs::name hashing: Vec::to_vec() copy vs zero-copy slice (4,000 × 2 × 128 KiB = 1 GiB)
+        // 3) blobs::name hashing: Vec::to_vec() copy vs zero-copy slice (4,000 Ã— 2 Ã— 128 KiB = 1 GiB)
         let root_blob = vec![0x33u8; 256];
         let vs = vec![0xAAu8; 128 * 1024];
         let ps = vec![0xBBu8; 128 * 1024];

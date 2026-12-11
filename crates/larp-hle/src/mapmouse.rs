@@ -94,7 +94,7 @@ const DEFAULT_MAP_DRAG_SENS: f32 = 2.5;
 const MIN_MAP_DRAG_SENS: f32 = 0.05;
 const MAX_MAP_DRAG_SENS: f32 = 50.0;
 /// A press moves this far (squared, client pixels) before it is a drag.
-const MAP_DRAG_THRESHOLD_SQ: i32 = 16;
+const MAP_DRAG_THRESHOLD_SQ: i64 = 16;
 /// A pulsed button is held at least this long and for this many polls of the pad.
 const PULSE_MIN_US: u64 = 60_000;
 const PULSE_MIN_POLLS: u32 = 2;
@@ -782,7 +782,9 @@ impl Ui {
                 Some((x - held.last.0, y - held.last.1, held.last_norm))
             } else {
                 let (dx, dy) = (x - held.origin.0, y - held.origin.1);
-                (dx * dx + dy * dy >= MAP_DRAG_THRESHOLD_SQ).then(|| {
+                // Signed 16-bit client coordinates can be 65,535 pixels apart.
+                let distance_sq = i64::from(dx).pow(2) + i64::from(dy).pow(2);
+                (distance_sq >= MAP_DRAG_THRESHOLD_SQ).then(|| {
                     held.dragged = true;
                     (dx, dy, held.last_norm)
                 })
@@ -1207,6 +1209,19 @@ mod tests {
         });
         assert_eq!(ui.moved(105, 100, [0.2, 0.1]), Some((5, 0, [0.1, 0.1])));
         assert_eq!(ui.moved(107, 103, [0.3, 0.2]), Some((2, 3, [0.2, 0.1])));
+    }
+
+    #[test]
+    fn map_drag_distance_handles_signed_message_coordinates() {
+        let lo = i32::from(i16::MIN);
+        let hi = i32::from(i16::MAX);
+        let origin = (lo, hi);
+        for (x, y) in [(lo + 4, hi), (hi, hi), (0, -1), (hi, lo)] {
+            let mut ui = Ui::new();
+            ui.lmb = Some(Held { origin, last: origin, last_norm: [0.0, 1.0], dragged: false });
+            assert_eq!(ui.moved(x, y, [1.0, 0.0]), Some((x - lo, y - hi, [0.0, 1.0])));
+            assert!(ui.lmb.unwrap().dragged);
+        }
     }
 
     #[test]

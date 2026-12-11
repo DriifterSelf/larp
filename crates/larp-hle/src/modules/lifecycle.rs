@@ -367,10 +367,16 @@ extern "system" fn window_proc(
     }
 }
 
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether final shutdown has started, including the title's suspend callbacks.
+pub fn title_ending() -> bool {
+    ENDING.load(Ordering::Acquire)
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -524,6 +530,10 @@ mod wndproc_tests {
 
     #[test]
     fn subclassed_ansi_window_forwards_paint_and_cleans_up_without_window_props() {
+        // `CreateWindowExA` hooks the window into `mouse::handle_window_message`
+        // and registers the presenter callback; serialize with `mouse` tests that
+        // install process-global `MockOsGuard` / capture state under `MOUSE_TEST_LOCK`.
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
         PAINT_COUNT.store(0, Ordering::SeqCst);
         CUSTOM_COUNT.store(0, Ordering::SeqCst);
 

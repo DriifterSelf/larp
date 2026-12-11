@@ -363,12 +363,10 @@ fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
         && !(key == "ds_haptics" && haptics_live)
 }
 
-/// Whether the Controls values to import wait for the next start: keyboard
-/// driving is read once at the title's start (`running`: what the title runs
-/// with), and the vehicle camera's auto-center only without its hook.
-fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
-    c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving)
-        || (!hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now))
+/// Whether the Controls values to import wait for the next start: only the vehicle camera's
+/// auto-center, without its hook (keyboard driving applies at once).
+fn controls_need_restart(c: &ControlsImport, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
+    !hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now)
 }
 
 /// Puts a checked plan into the menu: every value through the menu's own
@@ -431,7 +429,6 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     // Read before the import changes them: what runs now against what is asked.
     let controls_restart = controls_need_restart(
         &controls,
-        crate::vehicle::keyboard_driving(),
         mouse::vehicle_auto_center_mode(),
         crate::vehicle::auto_center_hook_active(),
     );
@@ -505,14 +502,23 @@ fn strip_verbatim(text: &str) -> String {
 }
 
 /// `text` in at most `width` columns, its end kept (`...` before it).
+/// Columns as the panel counts them: a CJK character takes two, so a path
+/// under a Chinese or Japanese user name still fits its line.
 fn shorten_tail(text: &str, width: usize) -> String {
-    let n = text.chars().count();
-    if n <= width {
+    use larp_core::i18n::{char_width, display_width};
+    if display_width(text) <= width {
         return text.to_owned();
     }
-    let keep = width.saturating_sub(3);
-    let tail: String = text.chars().skip(n - keep).collect();
-    format!("...{tail}")
+    let room = width.saturating_sub(3);
+    let (mut used, mut start) = (0, text.len());
+    for (at, c) in text.char_indices().rev() {
+        used += char_width(c);
+        if used > room {
+            break;
+        }
+        start = at;
+    }
+    format!("...{}", &text[start..])
 }
 
 /// Where the export is written: beside `settings.ini`.
@@ -943,18 +949,18 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_driving_and_the_auto_center_without_its_hook_ask_for_a_restart() {
+    fn only_the_auto_center_without_its_hook_asks_for_a_restart() {
         let none = ControlsImport::default();
         let drive = |on| ControlsImport { keyboard_driving: Some(on), ..Default::default() };
         let center = |m| ControlsImport { vehicle_auto_center: Some(m), ..Default::default() };
-        assert!(!controls_need_restart(&none, false, AutoCenterMode::Auto, false));
-        assert!(controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true));
-        assert!(!controls_need_restart(&drive(true), true, AutoCenterMode::Auto, true), "as it runs");
+        assert!(!controls_need_restart(&none, AutoCenterMode::Auto, false));
+        // Keyboard driving applies at once.
+        assert!(!controls_need_restart(&drive(true), AutoCenterMode::Auto, true));
+        assert!(!controls_need_restart(&drive(false), AutoCenterMode::Auto, false));
         // The auto-center is live with its hook, a restart without it.
-        assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, false));
-        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), false, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), AutoCenterMode::Auto, false));
     }
 
     #[test]
@@ -984,5 +990,29 @@ mod tests {
         let s = shorten_tail(r"C:\Users\someone\AppData\Local\Game\larp-settings-export.ini", 30);
         assert_eq!(s.chars().count(), 30);
         assert!(s.starts_with("...") && s.ends_with("larp-settings-export.ini"), "{s}");
+    }
+
+    #[test]
+    fn a_path_with_cjk_names_fits_its_columns() {
+        use larp_core::i18n::display_width;
+        let path = r"C:\Users\张伟\文档\我的游戏\存档\larp-settings-export.ini";
+        for width in [28, 30, 31, 34, 40] {
+            let s = shorten_tail(path, width);
+            assert!(
+                display_width(&s) <= width,
+                "{s} is {} columns, not {width}",
+                display_width(&s)
+            );
+            assert!(
+                display_width(&s) >= width - 1,
+                "{s} wastes room in {width} columns"
+            );
+            assert!(
+                s.starts_with("...") && s.ends_with("larp-settings-export.ini"),
+                "{s}"
+            );
+        }
+        // A path that fits in columns is left whole.
+        assert_eq!(shorten_tail(r"C:\张伟\a.ini", 13), r"C:\张伟\a.ini");
     }
 }

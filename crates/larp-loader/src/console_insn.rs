@@ -28,6 +28,11 @@
 //! The decoding, the bit-field arithmetic, the loop's arithmetic and the
 //! patch's bytes touch no Windows interface; the rest is compiled for Windows
 //! only.
+//!
+//! `insertq` with immediates is not emulated past its first execution at a
+//! site: it becomes a call to native code ([`insertq_thunk`]).
+
+mod insertq_thunk;
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
@@ -60,6 +65,10 @@ const ZERO_BUDGET: u64 = 1 << 30;
 /// The answers a remembered region gives before it is forgotten, so that a
 /// region freed or protected meanwhile does not stay writable for long.
 const REGION_USES: u32 = 4096;
+/// The answers a remembered next page gives before it is forgotten, so that
+/// a page freed or protected meanwhile does not stay readable for long: the
+/// same allowance as a region's.
+const ANSWER_USES: u32 = 4096;
 /// The lengths a `clwb` with a memory operand can have.
 const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
 /// The bytes left in the faulting instruction's page from which the caller
@@ -590,31 +599,36 @@ impl Regions {
 }
 
 /// Answers Windows gave a thread about the page after an instruction's: the
-/// instruction's address, and whether that page is readable.
+/// instruction's address, whether that page is readable, and the answers left
+/// (0: the slot is empty).
 #[derive(Debug, Clone, Copy)]
 struct Answers {
-    slots: [Option<(u64, bool)>; 4],
+    slots: [(u64, bool, u32); 4],
     next: usize,
 }
 
 impl Answers {
     const EMPTY: Answers = Answers {
-        slots: [None; 4],
+        slots: [(0, false, 0); 4],
         next: 0,
     };
 
-    fn get(&self, at: u64) -> Option<bool> {
-        self.slots
-            .iter()
-            .flatten()
-            .find(|(a, _)| *a == at)
-            .map(|(_, readable)| *readable)
+    /// A remembered answer for `at`; each answer is one of its
+    /// [`ANSWER_USES`], after which the slot is forgotten and the caller
+    /// asks Windows again rather than trusting an aged positive.
+    fn get(&mut self, at: u64) -> Option<bool> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|(a, _, uses)| *uses > 0 && *a == at)?;
+        slot.2 -= 1;
+        Some(slot.1)
     }
 
     fn put(&mut self, at: u64, readable: bool) {
         let i = self.next % self.slots.len();
         if let Some(slot) = self.slots.get_mut(i) {
-            *slot = Some((at, readable));
+            *slot = (at, readable, ANSWER_USES);
         }
         self.next = (i + 1) % self.slots.len();
     }
@@ -643,6 +657,11 @@ static WAIT_SITES: Sites = Sites::new();
 static SITES_PATCHED: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static SITES_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Wait exceptions at a site never tried because every one of the [`SITES`]
+/// was taken: each is emulated, as without the patch (diagnostics; the first
+/// is logged as a warning, so that a partial patch shows).
+#[cfg(windows)]
+static SITES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
 #[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
@@ -652,8 +671,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]) or patching a wait
-/// ([`patch_wait`]).
+/// A thread is replacing a `clwb` (see [`jump_over`]), patching a wait
+/// ([`patch_wait`]) or replacing an `insertq` ([`insertq_thunk`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
@@ -662,6 +681,7 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 /// that has them they never fault) and [`PATCH_WAITS`] is not off.
 #[cfg(windows)]
 pub(crate) fn configure() {
+    insertq_thunk::configure();
     use std::arch::x86_64::__cpuid;
     // CPUID 8000_0001h ECX bit 29: MONITORX and MWAITX; the extended leaf is
     // read only when the processor says it has it.
@@ -716,7 +736,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
             return -1;
         }
-        return 0;
+        // An `insertq` this thread faulted on became a call meanwhile: run it.
+        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
     };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
@@ -743,6 +764,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             other = kind(3),
             wait_sites_patched = SITES_PATCHED.load(Relaxed),
             wait_sites_refused = SITES_REFUSED.load(Relaxed),
+            wait_sites_full = SITES_FULL.load(Relaxed),
             memory_queries = QUERIES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
@@ -846,6 +868,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: the instruction the processor ran, ending at `next`.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
@@ -887,7 +913,16 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
 /// `at` is the address of code of the process.
 #[cfg(windows)]
 unsafe fn patch_wait(at: u64, op: Op) {
-    if !PATCHING.load(Relaxed) || WAIT_SITES.find(at).is_some() || WAIT_SITES.full() {
+    if !PATCHING.load(Relaxed) || WAIT_SITES.find(at).is_some() {
+        return;
+    }
+    if WAIT_SITES.full() {
+        if SITES_FULL.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                "console instructions: all {SITES} wait sites are taken; waits at other sites are emulated at every execution"
+            );
+        }
         return;
     }
     let Some((old, new)) = wait_patch(op) else {
@@ -896,9 +931,11 @@ unsafe fn patch_wait(at: u64, op: Op) {
     if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    // Another thread may have tried the site meanwhile; sites are
-    // remembered only by the thread that patches.
-    if WAIT_SITES.find(at).is_none() {
+    // Another thread may have tried the site, or taken the last slot,
+    // meanwhile; sites are remembered only by the thread that patches, and
+    // a site is patched only where it can be remembered (a patched site
+    // that faults mid-patch is told apart by it, see `retry_undecoded`).
+    if WAIT_SITES.find(at).is_none() && !WAIT_SITES.full() {
         let tried = match span(at, new.len()) {
             None => Err("crosses a 16-byte boundary"),
             Some(span) => match crate::threads::in_title_code(at as usize, new.len() as u32) {
@@ -1107,7 +1144,13 @@ fn writable_end(at: u64) -> Option<u64> {
 /// address and thread.
 #[cfg(windows)]
 fn next_page_readable(rip: u64) -> bool {
-    if let Ok(Some(readable)) = ANSWERS.try_with(|a| a.get().get(rip)) {
+    let remembered = ANSWERS.try_with(|a| {
+        let mut answers = a.get();
+        let readable = answers.get(rip);
+        a.set(answers);
+        readable
+    });
+    if let Ok(Some(readable)) = remembered {
         return readable;
     }
     let page = (rip & !(PAGE - 1)).wrapping_add(PAGE);
@@ -1181,8 +1224,8 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SITES, Sites, Span, Splice,
-        classify, retry_undecoded, span, splice, wait_patch,
+        ANSWER_USES, Answers, MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SITES, Sites,
+        Span, Splice, classify, retry_undecoded, span, splice, wait_patch,
     };
 
     /// A span's bytes as the value [`splice`] takes.
@@ -1346,5 +1389,23 @@ mod tests {
         assert!(!retry_undecoded(true, false, Some(false)));
         assert!(!retry_undecoded(true, false, None));
         assert!(!retry_undecoded(false, true, Some(true)));
+    }
+
+    #[test]
+    fn an_answer_is_forgotten_after_its_uses() {
+        // Both answers are cached, so both must decay: a stale "unreadable"
+        // keeps the emulator off a page that has since become readable.
+        for readable in [true, false] {
+            let mut answers = Answers::EMPTY;
+            answers.put(0x1_000, readable);
+            for _ in 0..ANSWER_USES {
+                assert_eq!(answers.get(0x1_000), Some(readable));
+            }
+            // Spent: the caller asks Windows again instead of trusting it,
+            // and the fresh answer it stores is the one given from then on.
+            assert_eq!(answers.get(0x1_000), None);
+            answers.put(0x1_000, !readable);
+            assert_eq!(answers.get(0x1_000), Some(!readable));
+        }
     }
 }

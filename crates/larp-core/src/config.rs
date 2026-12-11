@@ -24,7 +24,6 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let env_path = |k: &str| std::env::var_os(k).and_then(|v| env_path_value(&v));
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
@@ -78,10 +77,16 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
 
+/// The path variable `name` as [`Config::load`] reads it ([`env_path_value`]):
+/// `None` when unset, or empty once its spaces and quotes are gone.
+pub fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).and_then(|v| env_path_value(&v))
+}
+
 /// An environment value as a path: surrounding spaces and quotes go, as cmd
 /// keeps them (`set LARP_CACHE_DIR="D:\my cache"`); a value that is no
 /// Unicode is taken as it is. Empty after that, as unset.
-fn env_path_value(v: &OsStr) -> Option<PathBuf> {
+pub fn env_path_value(v: &OsStr) -> Option<PathBuf> {
     let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
     if v.is_empty() { None } else { Some(PathBuf::from(v)) }
 }
@@ -98,12 +103,28 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
 
 /// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
+    let base = default_base(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
     Ok(base.join("larp").join(name))
+}
+
+/// The folder [`default_dir`] is under: `LOCALAPPDATA`, else
+/// `XDG_CACHE_HOME`, else `.cache` in `HOME`. A value that is empty or not
+/// absolute is as unset (the XDG base directory rule), so the folders are
+/// never made relative to whatever folder larp was started in.
+fn default_base(
+    local: Option<&OsStr>,
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(local)
+        .or_else(|| absolute(xdg))
+        .or_else(|| absolute(home).map(|h| h.join(".cache")))
 }
 
 #[cfg(test)]
@@ -227,6 +248,53 @@ mod tests {
         std::fs::write(&file, b"").expect("the scratch file");
         assert!(cache_dir_at(&file.join("pipelines")).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An empty `XDG_CACHE_HOME` (exported blank by some session scripts)
+    /// or `LOCALAPPDATA` is as unset, and a relative one is ignored, as the
+    /// XDG base directory rule asks: the folders must not land relative to
+    /// the current folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_or_relative_base_folder_is_as_unset() {
+        let home = env("/home/u");
+        let cache = Some(PathBuf::from("/home/u/.cache"));
+        assert_eq!(default_base(None, env(""), home), cache);
+        assert_eq!(default_base(env(""), None, home), cache);
+        assert_eq!(default_base(env(""), env(""), home), cache);
+        assert_eq!(default_base(None, env("cache"), home), cache);
+        assert_eq!(default_base(None, None, env("")), None);
+        assert_eq!(
+            default_base(None, env("/xdg"), home),
+            Some(PathBuf::from("/xdg"))
+        );
+        assert_eq!(
+            default_base(env("/local"), env("/xdg"), home),
+            Some(PathBuf::from("/local"))
+        );
+    }
+
+    /// Relative and drive-relative Windows paths are as unset, so defaults
+    /// never depend on the current folder.
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_base_ignores_relative_paths_and_uses_priority_order() {
+        let home = env(r"C:\Users\u");
+        let home_cache = Some(PathBuf::from(r"C:\Users\u\.cache"));
+        assert_eq!(default_base(None, env("cache"), home), home_cache);
+        assert_eq!(default_base(None, env(r"E:xdg"), home), home_cache);
+        assert_eq!(
+            default_base(env("cache"), env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"E:\xdg"))
+        );
+        assert_eq!(
+            default_base(None, env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"E:\xdg"))
+        );
+        assert_eq!(
+            default_base(env(r"D:\local"), env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"D:\local"))
+        );
     }
 
     #[test]

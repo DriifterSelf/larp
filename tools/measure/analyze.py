@@ -48,19 +48,57 @@ CRASH_MARKERS = (
     "unhandled exception",
     "title main thread panicked",
     "panicked",
+    # larp-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
+    "title: aborts",
+    "title: calls terminate",
+    "title: passed an invalid parameter",
+    # larp-hle's SIGABRT handler: the only line an abort inside a host DLL leaves, as stderr text.
+    "host abort (",
+    # larp ending the process itself, with no exit line: larp-hle's host_gpu_failed (TerminateProcess), and the
+    # `abort` (a fail-fast, no SIGABRT) of larp-loader's trapped unimplemented import and larp-hle's
+    # hook_return_lost. Each writes this line to stderr.
+    "larp: host gpu failure:",
+    "larp: unimplemented import ",
+    "(its return address is lost); ending",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
+    # larp-gpu's other wordings, whose reason may carry none of the codes below (DXGI_ERROR_DEVICE_RESET,
+    # DXGI_ERROR_DRIVER_INTERNAL_ERROR): the removal context, and a removal found while views were made.
+    "device removal:",
+    "host device: removed",
     "dxgi_error_device_removed",
     "0x887a0005",
     "0x887a0006",
+    # DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_HUNG as signed exit codes (0x887A0004 is UNSUPPORTED).
     "-2005270523",
-    "-2005270524",
+    "-2005270522",
 )
-CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940))
-DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270524))
+# NTSTATUS codes a process ends with when an exception kills it, as signed exit codes: the fatal exceptions
+# larp-loader's crash handler reports (crash.rs `FATAL`): access violation 0xC0000005, illegal instruction
+# 0xC000001D, privileged instruction 0xC0000096, integer divide by zero 0xC0000094, stack overflow 0xC00000FD,
+# breakpoint 0x80000003; and the fail-fast 0xC0000409 and heap corruption 0xC0000374.
+CRASH_EXIT_CODES = frozenset((
+    -1073741819,
+    -1073741795,
+    -1073741674,
+    -1073741676,
+    -1073741571,
+    -2147483645,
+    -1073740791,
+    -1073740940,
+))
+DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270522))
 STALE_SECONDS = 24 * 60 * 60
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# larp-gpu names the adapter it made its device on: "... adapter adapter=AMD Radeon RX 7600 vendor=0x1002 ...".
+_ADAPTER_RE = re.compile(r"host device: selected high-performance adapter adapter=(.+?) vendor=0x")
+# larp-gpu's summary line for the card the host device ended up on, on every path (host.rs card_line):
+# "gpu            <name> (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA 591.44), ...", or
+# "..., driver version not given by the system, ...".
+_CARD_RE = re.compile(r"^gpu {12}(.+?) \(vendor 0x[0-9a-f]+, device 0x[0-9a-f]+\), (driver [^,]*)", re.MULTILINE)
+_CARD_DRIVER_RE = re.compile(r"^driver (\d+(?:\.\d+){3})(?: \(NVIDIA (\d+\.\d+)\))?$")
 _LEVEL_RE = re.compile(r"(?:^|\s)(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)", re.IGNORECASE | re.MULTILINE)
 _KNOWN_LINES = (
     "fps,",
@@ -115,7 +153,9 @@ def _hostname() -> str | None:
 
 # The rest of a path: everything up to the end of the line, a quote, or the next command-line option: a word
 # that starts with "-" or "--" and holds no "/" or "\", so a folder named "-b" inside a path does not end it.
-_PATH_END = r"""(?:[^"'\r\n](?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*[^"'\r\n]?"""
+# An apostrophe followed by a letter or digit is part of a name (C:\Users\O'Brien, D:\Bob's Games), not a quote.
+_PATH_CHAR = r"""(?:[^"'\r\n]|'(?=\w))"""
+_PATH_END = rf"""(?:{_PATH_CHAR}(?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*{_PATH_CHAR}?"""
 
 
 def redact(text: str, *, redact_ip: bool = True) -> str:
@@ -257,6 +297,31 @@ def host_info() -> dict:
     }
 
 
+def _card_driver(text: str) -> str | None:
+    """The driver version of larp's gpu line: NVIDIA's public number when it gives one, else DXGI's own; None when
+    the system gave none."""
+    m = _CARD_DRIVER_RE.match(text.strip())
+    return (m.group(2) or m.group(1)) if m else None
+
+
+def _with_log_adapter(host: dict, adapter: str | None, card: tuple[str, str | None] | None = None) -> dict:
+    """The GPU larp ran on, from its log, over what nvidia-smi names: nvidia-smi knows no AMD or Intel card,
+    and names its first GPU, which need not be larp's. larp's gpu line names the card and its driver on every
+    path, the default-adapter fallback included; without it (older logs), the adapter trace names the card and
+    nvidia-smi's driver version is kept only for that same GPU."""
+    if card:
+        host = dict(host)
+        host["gpu"], host["driver"] = card
+        return host
+    if not adapter:
+        return host
+    host = dict(host)
+    if (host.get("gpu") or "").strip().lower() != adapter.lower():
+        host["driver"] = None
+    host["gpu"] = adapter
+    return host
+
+
 def load_summary(path: Path) -> tuple[dict | None, str | None]:
     if not path.is_file():
         return None, "summary_missing"
@@ -339,19 +404,39 @@ def parse_csv_text(text: str):
 
 
 def parse_log_text(text: str) -> dict:
-    lower = text.lower()
-    recognized = bool(_LEVEL_RE.search(text)) or any(line in lower for line in _KNOWN_LINES)
+    # The startup advisor prints a possible GPU error code in the user's language before the title runs.
+    tag = r"\[(?:advisor|asesor|советник)\] "
+    # Windows PowerShell 5.1 wraps the first stderr message and repeats an excerpt in CategoryInfo.
+    native = r"\S+\.exe[ \t]+:[ \t]+"
+    record = (rf"(?:\r?\n(?:(?!{native})[^\r\n]+\r?\n)*?"
+              r"[ \t]+\+ fullyqualifiederrorid[ \t]*:[ \t]*nativecommanderror\b[^\n]*)?")
+    lower = re.sub(rf"(?m)^(?:{native}{tag}[^\n]*{record}|{tag}[^\n]*)", "", text.lower())
+    recognized = bool(_LEVEL_RE.search(lower)) or any(line in lower for line in _KNOWN_LINES)
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
     device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
     exit_code = None
-    match = re.search(r"title exited with(?: code)?\s+(-?\d+)", lower)
-    if match:
-        exit_code = int(match.group(1))
+    # larp logs the title's exit as a tracing field: "title: exits code=-1073741819 from=..." from the CRT's exit,
+    # "title: terminates the process code=3221225477 ..." from TerminateProcess (a u32 there). Colours between
+    # the field's name, "=" and its value are taken out first. "title exited with N" is the older wording.
+    plain = _ANSI_RE.sub("", lower)
+    matches = re.findall(
+        r"title: (?:exits|terminates the process) code=(-?\d+)|title exited with(?: code)?\s+(-?\d+)", plain
+    )
+    if matches:
+        exit_code = int("".join(matches[-1]))
+        if 2**31 <= exit_code < 2**32:
+            # The same NTSTATUS as the signed codes below, e.g. 0xC0000005.
+            exit_code -= 2**32
         if exit_code in CRASH_EXIT_CODES:
             crash.append(str(exit_code))
         if exit_code in DEVICE_REMOVED_EXIT_CODES:
             device.append(str(exit_code))
+    plain_text = _ANSI_RE.sub("", text)
+    adapters = _ADAPTER_RE.findall(plain_text)
+    cards = _CARD_RE.findall(plain_text)
     return {
+        "adapter": adapters[-1].strip() if adapters else None,
+        "card": (cards[-1][0].strip(), _card_driver(cards[-1][1])) if cards else None,
         "recognized": recognized,
         "crash": bool(crash),
         "crash_matched": crash,
@@ -368,7 +453,7 @@ def _percentile(ordered: list[float], p: float) -> float:
 
 
 def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float | None, bool]:
-    """Use the summary's duration when it is usable, else the CSV span.
+    """Use the duration covered by both the summary and the available CSV.
 
     Measurement scripts before the PresentMon v2 column fix can write
     ``seconds: 0`` even when the capture is complete.  The CSV is the
@@ -376,6 +461,8 @@ def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float 
     """
     seconds = _finite_float(summary.get("seconds"))
     if seconds is not None and seconds > 0:
+        if csv_seconds is not None and csv_seconds > 0:
+            return min(seconds, csv_seconds), False
         return seconds, False
     if csv_seconds is not None and csv_seconds > 0:
         return csv_seconds, True
@@ -418,15 +505,35 @@ def compute_metrics(summary: dict, intervals: list[float]) -> dict:
         "busy_threads": _vram_value(summary.get("busy_threads")),
     }
     if intervals:
-        ordered = sorted(intervals)
-        for key, p in (("median_ms", 50.0), ("p95_ms", 95.0), ("p99_ms", 99.0)):
-            if metrics[key] is None:
-                metrics[key] = round(_percentile(ordered, p), 3)
+        # The measurement summary normally already contains these values.
+        # Sorting a large interval list just to discard the result adds O(n log n)
+        # work and a full temporary list to the report step.
+        percentile_keys = ("median_ms", "p95_ms", "p99_ms")
+        ordered = sorted(intervals) if any(metrics[key] is None for key in percentile_keys) else None
+        if ordered is not None:
+            for key, p in (("median_ms", 50.0), ("p95_ms", 95.0), ("p99_ms", 99.0)):
+                if metrics[key] is None:
+                    metrics[key] = round(_percentile(ordered, p), 3)
         if metrics["max_ms"] is None:
-            metrics["max_ms"] = round(ordered[-1], 3)
-        for threshold, key in ((250, "frames_over_250ms"), (500, "frames_over_500ms"), (1000, "frames_over_1000ms")):
-            if metrics[key] is None:
-                metrics[key] = sum(1 for value in ordered if value > threshold)
+            maximum = ordered[-1] if ordered is not None else max(intervals)
+            metrics["max_ms"] = round(maximum, 3)
+
+        missing_thresholds = [
+            (threshold, key)
+            for threshold, key in (
+                (250, "frames_over_250ms"),
+                (500, "frames_over_500ms"),
+                (1000, "frames_over_1000ms"),
+            )
+            if metrics[key] is None
+        ]
+        if missing_thresholds:
+            counts = {key: 0 for _, key in missing_thresholds}
+            for value in intervals:
+                for threshold, key in missing_thresholds:
+                    if value > threshold:
+                        counts[key] += 1
+            metrics.update(counts)
         if metrics["fps"] is None:
             metrics["fps"] = round(1000.0 * len(intervals) / sum(intervals), 2)
     return metrics
@@ -614,7 +721,7 @@ def build_report(
         "status": status,
         "exit_code": EXIT_FOR_STATUS[status],
         "identity": identity,
-        "host": host_info(),
+        "host": _with_log_adapter(host_info(), log_signals.get("adapter"), log_signals.get("card")),
         "capture": {
             "valid": summary.get("valid") is True,
             "reason": _text_or_none(summary.get("reason")),
@@ -805,6 +912,7 @@ def _run(argv: list[str]) -> int:
     summary = summary or {}
 
     intervals: list[float] = []
+    times: list[float] = []
     csv_seconds: float | None = None
     csv_error = None
     if csv_path.is_file():
