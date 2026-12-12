@@ -14,6 +14,11 @@ def histogram(n, draws, submits):
             f"draws and dispatches recorded: {draws}; ExecuteCommandLists begun: {submits}")
 
 
+def plain_histogram(stamp, draws="1", submits="1"):
+    return (f"{stamp}  INFO framewaits: per frame over 2 frames, "
+            f"draws and dispatches recorded: {draws}; ExecuteCommandLists begun: {submits}")
+
+
 # A report as Windows PowerShell 5.1 wrote it through `2>&1 | Tee-Object`, ANSI codes included: a Python
 # stand-in for larp.exe printed it, the console was 120 columns wide, and the block's command line is replaced.
 WRAPPED_REPORT = [
@@ -100,6 +105,117 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(result["histogram_frames"], 2)
         self.assertEqual(result["approx_pct_records_from_ms_47"], 75)
         self.assertEqual(result["approx_pct_submits_from_ms_47"], 16.7)
+
+    def test_w1_wrapped_report_at_narrow_widths_and_after_a_resize(self):
+        # Tee-Object breaks at the console's width, which need not be 80+: at 40/60/78 columns, and after a resize
+        # from 120 to 50 mid-report, no piece reaches 79 characters, yet the pieces are busy numbers, not new lines.
+        whole = WRAPPED_REPORT[0].replace("\x1b[2m", "").replace("\x1b[0m", "") + "".join(WRAPPED_REPORT[1:])
+
+        def wrapped(width):
+            return [whole[at:at + width] for at in range(0, len(whole), width)]
+
+        resized, at = [], 0
+        for width in [120] + [50] * (len(whole) // 50 + 1):
+            if at >= len(whole):
+                break
+            resized.append(whole[at:at + width])
+            at += width
+        for name, lines in (("26", wrapped(26)), ("40", wrapped(40)), ("60", wrapped(60)), ("78", wrapped(78)),
+                            ("resize", resized)):
+            with self.subTest(width=name):
+                result = summarize(lines, "2026-01-01T00:00:00", "2026-01-02T00:00:00")
+                self.assertEqual(result["histogram_frames"], 2)
+                self.assertEqual(result["submits_per_frame"], 0.6)
+                self.assertEqual(result["approx_pct_records_from_ms_47"], 75)
+                self.assertEqual(result["approx_pct_submits_from_ms_47"], 16.7)
+
+    def test_w2_decorated_histogram_alone_is_counted(self):
+        for exe in ("larp.exe", "python.exe"):
+            with self.subTest(exe=exe):
+                lines = [f"{exe} : " + plain_histogram("2026-01-01T12:00:00")]
+                self.assertEqual(summarize(lines, "2026-01-01T00:00:00", "2026-01-02T00:00:00")["histogram_frames"], 2)
+
+    def test_w2_decorated_out_of_range_histogram_after_a_long_line_is_excluded(self):
+        # Glued to the long line before it, a decorated report was judged by that line's time and counted here.
+        lines = [
+            plain_histogram("2026-01-01T12:00:00"),
+            "2026-01-01T12:00:01  INFO larp: " + "x" * 60,
+            "larp.exe : " + plain_histogram("2026-01-01T13:00:00", draws="9", submits="9"),
+        ]
+        result = summarize(lines, "2026-01-01T12:00:00", "2026-01-01T13:00:00")
+        self.assertEqual(result["histogram_frames"], 2)
+        self.assertEqual(result["records_per_frame"], 1)
+
+    def test_w2_decorated_durations_are_counted(self):
+        lines = [
+            plain_histogram("2026-01-01T12:00:00"),
+            "python.exe : 2026-01-01T12:00:01  INFO framewaits: per frame over 2 frames: "
+            "its calls as ms inside: ExecuteCommandLists 11 (1); the present 3 (1)",
+        ]
+        result = summarize(lines, "2026", "2027")
+        self.assertEqual(result["duration_frames"]["execute_ms"], 2)
+        self.assertEqual(result["execute_ms"], 11)
+
+    def test_w7_seven_digit_unzoned_bounds_compare_by_instant(self):
+        stamp = plain_histogram("2026-01-01T12:00:00.123456Z")
+        second = "2026-01-01T12:00:00"
+        # A tick past the stamp's microsecond: excluded as a start, included under the same bound as an end.
+        with self.assertRaises(ValueError):
+            summarize([stamp], second + ".1234567", "2026-01-01T13:00:00")
+        self.assertEqual(
+            summarize([stamp], second, second + ".1234567")["histogram_frames"], 2)
+        # A seventh digit of zero is the stamp's own microsecond: inclusive there, exclusive under it as an end.
+        self.assertEqual(
+            summarize([stamp], second + ".1234560", "2026-01-01T13:00:00")["histogram_frames"], 2)
+        with self.assertRaises(ValueError):
+            summarize([stamp], second, second + ".1234560")
+        # Against a stamp with no fraction: a zero fraction is its second, a tick past it is after it.
+        plain = plain_histogram(second)
+        self.assertEqual(summarize([plain], second + ".0000000", "2026-01-01T13:00:00")["histogram_frames"], 2)
+        with self.assertRaises(ValueError):
+            summarize([plain], "2026-01-01T11:00:00", second + ".0000000")
+        with self.assertRaises(ValueError):
+            summarize([plain], second + ".0000001", "2026-01-01T13:00:00")
+        self.assertEqual(
+            summarize([plain], "2026-01-01T11:00:00", second + ".0000001")["histogram_frames"], 2)
+
+    def test_c1_empty_executes_without_a_trailing_space(self):
+        line = ("2026-01-01T12:00:00  INFO framewaits: per frame over 2 frames, "
+                "draws and dispatches recorded: 1; ExecuteCommandLists begun:")
+        result = summarize([line], "2026", "2027")
+        self.assertEqual(result["histogram_frames"], 2)
+        self.assertEqual(result["records_per_frame"], 1)
+        self.assertEqual(result["submits_per_frame"], 0)
+        self.assertIsNone(result["approx_pct_submits_from_ms_47"])
+
+    def test_c2_bins_reject_spellings_the_producer_never_writes(self):
+        for word in ("nan", "inf", "-inf", "1e5", "1_0"):
+            with self.subTest(word=word):
+                with self.assertRaises(ValueError) as raised:
+                    queue_timing.bins(f"1 {word}")
+                self.assertEqual(str(raised.exception), "Unexpected histogram layout")
+
+    def test_c2_cut_prefix_that_is_not_a_producer_number_is_a_named_layout_error(self):
+        # The break fell after "1e" of a word glued on from the next line; float() alone leaked its own message.
+        with self.assertRaises(ValueError) as raised:
+            queue_timing.bins("1 1ethread", cuts=[4])
+        self.assertEqual(str(raised.exception), "Unexpected histogram layout")
+        self.assertEqual(queue_timing.bins("0.1thread", cuts=[3]), (0.1, 0))
+        # Breaks inside the number ("0" | ".1") and inside the next line's word ("thread" split in two) bracket
+        # the break where the number ends: the last prefix that is a producer number is the number.
+        self.assertEqual(queue_timing.bins("0.1thread", cuts=[1, 3]), (0.1, 0))
+        self.assertEqual(queue_timing.bins("0.1threadx", cuts=[3, 6]), (0.1, 0))
+
+    def test_c3_malformed_duration_number_is_a_named_layout_error(self):
+        # Named, not silently skipped: the durations in this line are not the producer's layout.
+        lines = [
+            plain_histogram("2026-01-01T12:00:00"),
+            "2026-01-01T12:00:01 framewaits: per frame over 2 frames: its calls as ms inside: "
+            "ExecuteCommandLists 1.2.3 (1)",
+        ]
+        with self.assertRaises(ValueError) as raised:
+            summarize(lines, "2026", "2027")
+        self.assertEqual(str(raised.exception), "Unexpected histogram layout")
 
     def test_cli_reads_a_wrapped_utf16_log(self):
         text = "\r\n".join([DECORATED_FIRST] + ERROR_BLOCK + WRAPPED_REPORT) + "\r\n"
@@ -191,6 +307,24 @@ class QueueTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 self.assertEqual(summarize(lines, prefix, "2026-01-02")["histogram_frames"], 2)
 
+    def test_an_invalid_prefix_bound_is_refused(self):
+        for text in ("2026-13", "2026-02-30"):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError) as raised:
+                    summarize([histogram(2, "1", "1")], text, "2027")
+                self.assertIn("not a UTC time or a prefix of one", str(raised.exception))
+
+    def test_cli_names_a_missing_log_file_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run(
+                [sys.executable, queue_timing.__file__, str(Path(folder) / "missing.log"), "2026", "2027"],
+                capture_output=True, text=True,
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("missing.log", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_cli_names_a_bound_it_cannot_compare(self):
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "run.log"
@@ -203,6 +337,19 @@ class QueueTests(unittest.TestCase):
         self.assertIn("not a UTC time or a prefix of one", result.stderr)
         self.assertEqual(result.stdout, "")
 
+
+
+    def test_each_play_launcher_hands_tee_one_plain_line_per_write(self):
+        # PowerShell 5.1 turns a native program's redirected stderr into error records, and Tee-Object writes
+        # their formatted text: an "At line" block, a prefix, and every line broken at the console's width.
+        # A pipeline through ForEach-Object hands Tee strings instead, one whole line per write, which is what
+        # a "framewaits:" report needs to be parsed. Read rather than run: the launchers are shell text.
+        launchers = Path(__file__).resolve().parents[2] / "docs" / "launchers"
+        tee = [line for launcher in launchers.glob("*-Play-*.bat")
+               for line in launcher.read_text(encoding="utf-8").splitlines() if "Tee-Object" in line]
+        self.assertEqual(len(tee), 6)
+        for line in tee:
+            self.assertIn("2>&1 | ForEach-Object { $_.ToString() } | Tee-Object", line)
 
 if __name__ == "__main__":
     unittest.main()

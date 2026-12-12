@@ -294,9 +294,17 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .and_then(|want| {
-            ffx::versions(library, ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
+            let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
+            let found = offered.iter().find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")));
+            if found.is_none() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
+                SAID.call_once(|| {
+                    tracing::warn!(requested = %want, ?names, "FSR: LARP_FSR_VERSION names no version the runtime offers; its own pick is made (said once)");
+                });
+            }
+            found
+                .cloned()
                 .map(|(id, name)| {
                     tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
                     ffx::OverrideVersion {

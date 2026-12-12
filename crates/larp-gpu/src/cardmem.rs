@@ -457,8 +457,9 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
+/// title's resources share pages (`crate::poolheap`): on a UMA host (its
+/// card memory is the system's) and on a card whose budget is under
+/// [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
 /// says it for the run, whatever the card.
@@ -470,7 +471,13 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => {
+            if crate::host::is_uma_if_ready() {
+                *BY_BUDGET.get_or_init(|| true)
+            } else {
+                figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER))
+            }
+        }
     })
 }
 

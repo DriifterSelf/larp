@@ -845,6 +845,11 @@ mod tests {
     use std::ffi::c_void;
     use std::ffi::OsStr;
 
+    /// A 5950X / 7950X / 9950X: two CCDs of 8 cores (16 processors) under
+    /// two 32 MiB caches.
+    const FIRST: u64 = 0xffff;
+    const SECOND: u64 = 0xffff_0000;
+
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {
         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
@@ -854,6 +859,8 @@ mod tests {
         assert_eq!(mode("free"), Mode::Free);
         assert_eq!(mode("FREE"), Mode::Free);
         assert_eq!(mode(" Title\r"), Mode::Title);
+        assert_eq!(mode("ccd"), Mode::Ccd);
+        assert_eq!(mode(" CCD\r"), Mode::Ccd);
     }
 
     #[test]
@@ -863,11 +870,6 @@ mod tests {
             assert_eq!(mode(value), Mode::Fast { explicit: false }, "{value:?}");
         }
     }
-
-    /// A 5950X / 7950X / 9950X: two CCDs of 8 cores (16 processors) under
-    /// two 32 MiB caches.
-    const FIRST: u64 = 0xffff;
-    const SECOND: u64 = 0xffff_0000;
 
     #[test]
     fn failed_resume_closes_the_new_thread() {

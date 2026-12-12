@@ -1727,6 +1727,51 @@ impl Module {
         self.blocks[block].term
     }
 
+    /// Every block that returns branches to one block that returns, as DXC
+    /// writes a function. The structurizer of dxil-spirv before November 2026
+    /// (in vkd3d-proton before 3.2, so in Proton 11.0) found no merge point
+    /// for a loop with one exit that returns and another that goes on to code
+    /// also reached from outside the loop, and wrote SPIR-V that leaves the
+    /// loop by neither its merge nor its continue; RADV crashed reading it.
+    /// Exact: a return takes no value here. Nothing when fewer than two
+    /// blocks return. A module has one function with a body (`main`), whose
+    /// blocks are all of `blocks`; every other function is a declaration.
+    pub fn single_return(&mut self) {
+        debug_assert!(
+            self.funcs.iter().filter(|f| f.body).count() <= 1,
+            "single_return: the blocks of a module belong to its one defined function"
+        );
+        let returning: Vec<usize> = (0..self.blocks.len())
+            .filter(|&b| matches!(self.blocks[b].term, Some(Term::Ret)))
+            .collect();
+        if returning.len() < 2 {
+            return;
+        }
+        let ret = self.new_block();
+        self.blocks[ret].term = Some(Term::Ret);
+        for b in returning {
+            self.blocks[b].term = Some(Term::Br(ret));
+        }
+    }
+
+    /// The exits of a finished program: a pixel program's discards moved to
+    /// one exit block ([`Self::unify_pixel_discards`], with
+    /// `defer_discards`), then every return sent to one block
+    /// ([`Self::single_return`], with `single_return`). In that order: the
+    /// first acts only while two or more blocks return, which the second
+    /// ends. Returns the discard calls moved.
+    pub fn join_exits(&mut self, defer_discards: bool, single_return: bool) -> usize {
+        let moved = if defer_discards {
+            self.unify_pixel_discards()
+        } else {
+            0
+        };
+        if single_return {
+            self.single_return();
+        }
+        moved
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -1781,7 +1826,7 @@ impl Module {
         successors(self.blocks[b].term)
     }
 
-    /// `LARP_JOIN_EDGES` (on by default on Windows, `super::join_edges`): a block with no phi
+    /// `LARP_JOIN_EDGES` (off unless asked for, `super::join_edges`): a block with no phi
     /// and no instruction that only jumps on (the lowering gives every forward edge into a
     /// join a block of its own, for what it computes on that edge, and most stay empty) is
     /// left out: the block before it goes straight on and the target's phis name that block.
@@ -2770,6 +2815,27 @@ mod tests {
     }
 
     #[test]
+    fn single_return_sends_every_return_to_one_block() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let left = m.new_block();
+        let right = m.new_block();
+        let c = m.bool(true);
+        m.terminate(entry, Term::CondBr(c, left, right));
+        m.terminate(left, Term::Ret);
+        m.terminate(right, Term::Ret);
+        m.single_return();
+        assert_eq!(m.blocks.len(), 4);
+        assert!(matches!(m.term(3), Some(Term::Ret)));
+        assert!(matches!(m.term(left), Some(Term::Br(3))));
+        assert!(matches!(m.term(right), Some(Term::Br(3))));
+        assert!(matches!(m.term(entry), Some(Term::CondBr(_, l, r)) if l == left && r == right));
+        // One return: nothing changes.
+        m.single_return();
+        assert_eq!(m.blocks.len(), 4);
+    }
+
+    #[test]
     fn primitive_type_cache_preserves_insertion_order_and_single_latches() {
         let mut m = Module::default();
         let f = m.float();
@@ -2968,6 +3034,35 @@ mod pixel_discard_tests {
         assert!(!module.write().is_empty());
     }
 
+    /// Two returning blocks, the first discarding: (module, that block).
+    fn two_returns_one_discarding() -> (Module, usize) {
+        let (mut module, discard) = module_with_discard();
+        let entry = module.new_block();
+        let early = module.new_block();
+        let late = module.new_block();
+        let opcode = module.i32(82);
+        let zero = module.i32(0);
+        let condition = module.cmp(entry, pred::EQ, zero, zero);
+        module.terminate(entry, Term::CondBr(condition, early, late));
+        module.call(early, discard, vec![opcode, condition]);
+        module.terminate(early, Term::Ret);
+        module.terminate(late, Term::Ret);
+        (module, early)
+    }
+
+    #[test]
+    fn discards_are_deferred_where_every_return_is_joined_too() {
+        let (mut module, early) = two_returns_one_discarding();
+        assert_eq!(module.join_exits(true, true), 1);
+        assert!(module.blocks[early].body.is_empty());
+        assert_eq!(reachable_returns(&module).len(), 1);
+        // Control: without the discards' pass only the returns are joined.
+        let (mut plain, early) = two_returns_one_discarding();
+        assert_eq!(plain.join_exits(false, true), 0);
+        assert_eq!(plain.blocks[early].body.len(), 1);
+        assert_eq!(reachable_returns(&plain).len(), 1);
+    }
+
     #[test]
     fn one_return_is_left_unchanged() {
         let (mut module, discard) = module_with_discard();
@@ -3051,4 +3146,76 @@ mod pixel_discard_tests {
         assert_eq!(reachable_returns(&module).len(), 3);
         assert!(!module.write().is_empty());
     }
+}
+
+#[cfg(test)]
+impl Module {
+    /// The instructions of the blocks reached from the entry, one per line,
+    /// with results numbered in order and constants and functions written
+    /// out: two modules that compute the same thing the same way list the
+    /// same, whatever constants or dead code each made on the way.
+    pub(crate) fn listing(&self) -> String {
+        use std::fmt::Write;
+        let reached = self.reached();
+        let mut num = FxHashMap::default();
+        let mut out = String::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            let _ = writeln!(out, "block {b}:");
+            for &i in block.phis.iter().chain(&block.body) {
+                let n = num.len();
+                num.insert(i, n);
+                let op = self.rename(&format!("{:?}", self.insts[i as usize].op), &num);
+                let _ = writeln!(out, "  %{n} = {op}");
+            }
+            let _ = writeln!(out, "  {}", self.rename(&format!("{:?}", block.term), &num));
+        }
+        out
+    }
+
+    /// Constant `id` written out, an aggregate's elements included.
+    fn const_text(&self, id: u32) -> String {
+        match &self.consts[id as usize].1 {
+            Const::Aggregate(all) => {
+                let all: Vec<String> = all.iter().map(|&e| self.const_text(e)).collect();
+                format!("{{{}}}", all.join(", "))
+            }
+            k => format!("{k:?}"),
+        }
+    }
+
+    /// `text` (an operation's `Debug`) with its values named as [`Self::listing`] names them.
+    fn rename(&self, text: &str, num: &FxHashMap<u32, usize>) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((at, key)) = ["Inst(", "Const(", "Func(", "Global("]
+            .iter()
+            .filter_map(|&k| rest.find(k).map(|at| (at, k)))
+            .min()
+        {
+            let end = at + key.len() + rest[at + key.len()..].find(')').expect("a closing parenthesis");
+            out.push_str(&rest[..at]);
+            let id: u32 = rest[at + key.len()..end].parse().expect("an index");
+            match key {
+                "Inst(" => match num.get(&id) {
+                    Some(n) => write_into(&mut out, format_args!("%{n}")),
+                    None => write_into(&mut out, format_args!("%later{id}")),
+                },
+                "Const(" => out.push_str(&self.const_text(id)),
+                "Func(" => out.push_str(&self.funcs[id as usize].name),
+                _ => out.push_str(&self.globals[id as usize].name),
+            }
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+#[cfg(test)]
+fn write_into(out: &mut String, args: std::fmt::Arguments) {
+    use std::fmt::Write;
+    let _ = out.write_fmt(args);
 }

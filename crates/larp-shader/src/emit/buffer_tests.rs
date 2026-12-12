@@ -92,6 +92,110 @@ fn nearest(a: u32, d: u32) -> u32 {
     best
 }
 
+/// Runs a GPU test on the hardware adapter and WARP, skipping a backend whose
+/// device cannot be opened or does not report SM 6.6.
+///
+/// Only opening the device may skip: once a backend has yielded a host,
+/// `execute` must run its assertions. An error from it (pipeline creation,
+/// dispatch, validation) is returned with the backend's name, and the caller
+/// panics on it as it does on an assertion.
+pub(super) fn run_on_capable_backends<H>(
+    mut open: impl FnMut(bool) -> Result<H, String>,
+    mut execute: impl FnMut(&str, &H) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut ran = false;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let host = match open(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        execute(label, &host).map_err(|e| format!("{label}: {e}"))?;
+        ran = true;
+    }
+    if !ran {
+        eprintln!("no SM 6.6 device; skipped");
+    }
+    Ok(())
+}
+
+/// An unsupported backend is skipped, a capable backend runs its assertions,
+/// and a capable backend's execution or validation error is still a failure.
+#[test]
+fn unsupported_backends_skip_but_capable_backend_failures_do_not() {
+    run_on_capable_backends(
+        |_| Err::<(), _>("SM 0x65 only".to_owned()),
+        |_, ()| unreachable!("no backend opened"),
+    )
+    .expect("two unsupported backends skip cleanly");
+
+    let mut executed = 0;
+    run_on_capable_backends(
+        |warp| {
+            if warp {
+                Err("SM 0x62 only".to_owned())
+            } else {
+                Ok(())
+            }
+        },
+        |label, ()| {
+            assert_eq!(label, "hardware");
+            executed += 1;
+            Ok(())
+        },
+    )
+    .expect("the supported backend runs");
+    assert_eq!(executed, 1);
+
+    // The flag picks the backend: only WARP opens, and only WARP runs.
+    let mut warp_runs = 0;
+    run_on_capable_backends(
+        |warp| {
+            if warp {
+                Ok(())
+            } else {
+                Err("SM 0x65 only".to_owned())
+            }
+        },
+        |label, ()| {
+            assert_eq!(label, "warp");
+            warp_runs += 1;
+            Ok(())
+        },
+    )
+    .expect("the supported backend runs");
+    assert_eq!(warp_runs, 1);
+
+    let failed = run_on_capable_backends(
+        |_| Ok::<(), String>(()),
+        |_, ()| Err("pipeline creation failed".to_owned()),
+    );
+    assert_eq!(
+        failed,
+        Err("hardware: pipeline creation failed".to_owned()),
+        "a capable backend's failure must not become a skip"
+    );
+
+    // The first backend passing does not hide a failure on the second.
+    let late = run_on_capable_backends(
+        |_| Ok::<(), String>(()),
+        |label, ()| {
+            if label == "warp" {
+                Err("validation failed".to_owned())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(
+        late,
+        Err("warp: validation failed".to_owned()),
+        "a failure on the second backend must not be hidden by the first passing"
+    );
+}
+
 /// Every code of every width from 2 to 16 gives the nearest float by the
 /// method `norm_quotient` takes for its width, and by `exact_norm` for any.
 #[test]
@@ -111,7 +215,7 @@ fn normalized_quotients_are_nearest_for_every_code() {
 }
 
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -120,6 +224,7 @@ mod gpu {
 
     use super::super::host::Host;
     use super::super::{HostShader, lower, validator};
+    use super::run_on_capable_backends;
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use crate::{io, ir, resource, structure};
 
@@ -432,7 +537,7 @@ mod gpu {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
             let mut device: Option<ID3D12Device> = None;
             if warp {
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                let adapter = Host::warp_adapter(&factory)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -530,6 +635,37 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+        run_and_read(host, shader, cases, typed, 1)
+    }
+
+    pub(in crate::emit) fn wave_hosts(width: u32) -> Vec<(String, Host)> {
+        let mut hosts = Vec::new();
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).unwrap();
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+                let desc = adapter.GetDesc1().unwrap();
+                if desc.Flags & 2 != 0 { continue; }
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() { continue; }
+                let device = device.unwrap();
+                let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+                if device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut caps).cast(), size_of_val(&caps) as u32).is_err()
+                    || !caps.WaveOps.as_bool() || !(caps.WaveLaneCountMin..=caps.WaveLaneCountMax).contains(&width) { continue; }
+                let end = desc.Description.iter().position(|&unit| unit == 0).unwrap_or(desc.Description.len());
+                hosts.push((String::from_utf16_lossy(&desc.Description[..end]), Host { device }));
+            }
+        }
+        hosts
+    }
+
+    pub(in crate::emit) fn run_words(host: &Host, shader: &HostShader, case: [u32; 4], words: usize) -> Result<Vec<u32>, String> {
+        run_and_read(host, shader, &[case], None, words)
+    }
+
+    fn run_and_read(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, words: usize) -> Result<Vec<u32>, String> {
+        assert!((1..=1024).contains(&words));
+        let bytes = 4 * words as u64;
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
@@ -547,9 +683,9 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let target = buffer(device, bytes.max(256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-            let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(device, bytes * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -564,7 +700,7 @@ mod gpu {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: 64,
+                        NumElements: words.max(64) as u32,
                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                         ..Default::default()
                     },
@@ -726,7 +862,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.CopyBufferRegion(&back, bytes * i as u64, &target, 0, bytes);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -749,7 +885,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), words * cases.len()).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -771,22 +907,14 @@ mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut ran = 0;
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
-                Ok(host) => host,
-                Err(e) => {
-                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
-                    continue;
-                }
-            };
-            let got = run(&host, shader, cases, typed).unwrap_or_else(|e| panic!("{label}: {e}"));
+        run_on_capable_backends(device, |label, host| {
+            let got = run(host, shader, cases, typed)?;
             for (case, got) in cases.iter().zip(got) {
                 check(label, *case, got);
             }
-            ran += 1;
-        }
-        assert!(ran > 0, "no SM 6.6 device");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// Codes of the normalized formats sampled below: every code of up to
@@ -1238,6 +1366,138 @@ mod gpu {
         }
 
         #[test]
+        fn med3_ieee_observes_signaling_nan_order_and_ignores_omod() {
+            let snan = 0x7F81_2345;
+            let neg_snan = 0xFF82_3456;
+            let neg_one = (-1.0f32).to_bits();
+            let neg_two = (-2.0f32).to_bits();
+            let (zero, quarter, half, one) = (0, 0.25f32.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits());
+
+            // Raw operands, IEEE-off results [unscaled, mul:2], and the IEEE-on result.
+            // Native MED3 quiets a signaling NaN in src2 while retaining its sign and payload.
+            let samples = [
+                ([snan, neg_one, one, 0], [neg_one, neg_two], one),
+                ([neg_one, snan, one, 0], [neg_one, neg_two], one),
+                ([neg_one, one, snan, 0], [neg_one, neg_two], 0x7FC1_2345),
+                ([neg_snan, neg_one, one, 0], [neg_one, neg_two], one),
+                ([neg_one, neg_snan, one, 0], [neg_one, neg_two], one),
+                ([neg_one, one, neg_snan, 0], [neg_one, neg_two], 0xFFC2_3456),
+                ([neg_one, quarter, one, 0], [quarter, half], quarter),
+                ([neg_one, zero, one, 0], [zero, zero], zero),
+            ];
+            let inputs = samples.map(|(input, _, _)| input);
+            let [op, sources] = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            // The single-thread shader has no wave operations. Both guest wave sizes
+            // can use the normal arithmetic path on any SM 6.6 device, including WARP.
+            for (guest_wave, wave64) in [(32, false), (64, true)] {
+                for (scale, omod) in [0, 1 << 27].into_iter().enumerate() {
+                    for ieee in [0, 1] {
+                        // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 9, 1), ieee; s_nop 7; v_med3_f32.
+                        let body = [0xBA80_0241, ieee, 0xBF80_0007, op, sources | omod];
+                        let shader = with_float_bits(0, || build_cs_with(&body, false, [1, 1, 1], wave64, true));
+                        run_cases(&shader, &inputs, |backend, input, actual| {
+                            let &(_, off, on) = samples.iter().find(|(bits, _, _)| *bits == input).unwrap();
+                            let expected = if ieee == 0 { off[scale] } else { on };
+                            assert_eq!(
+                                actual, expected,
+                                "{backend} guest wave{guest_wave} MODE.IEEE={ieee} scale={} inputs {input:08x?}: got {actual:08x}, expected {expected:08x}",
+                                1 << scale,
+                            );
+                        });
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn med3_ieee_result_classes_with_fixed_denorm_mode() {
+            let snan = 0x7F81_2345;
+            let qnan = f32::NAN.to_bits();
+            let inf = f32::INFINITY.to_bits();
+            let neg_inf = f32::NEG_INFINITY.to_bits();
+            let neg_zero = (-0.0f32).to_bits();
+            let one = 1.0f32.to_bits();
+            let neg_one = (-1.0f32).to_bits();
+            // Raw operands and results for IEEE clear/set, checked on native RDNA2.
+            let cases = [
+                ([snan, neg_inf, inf], [neg_inf, inf]),
+                ([neg_inf, snan, inf], [neg_inf, inf]),
+                ([neg_inf, inf, snan], [neg_inf, qnan]),
+                ([snan, neg_one, one], [neg_one, one]),
+                ([snan, neg_inf, neg_zero], [neg_inf, neg_zero]),
+                ([snan, neg_inf, 0], [neg_inf, 0]),
+                ([inf, neg_zero, neg_inf], [neg_zero, neg_zero]),
+                ([inf, 0, neg_inf], [0, 0]),
+                ([snan, one, qnan], [one, qnan]),
+            ];
+            let [op, sources] = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            for (guest_wave, wave64) in [(32, false), (64, true)] {
+                for ieee in [0, 1] {
+                    // Set FP_DENORM32=0 and then IEEE, waiting after each register write.
+                    let body = [
+                        0xBA80_0901, 0, 0xBF80_0007, 0xBA80_0241, ieee, 0xBF80_0007, op, sources,
+                    ];
+                    let shader = with_float_bits(0, || {
+                        build_cs_with(&body, false, [1, 1, 1], wave64, true)
+                    });
+                    let inputs = cases.map(|([a, b, c], expected)| [a, b, c, expected[ieee as usize]]);
+                    run_cases(&shader, &inputs, |backend, [a, b, c, expected], actual| {
+                        assert!(
+                            bits_match_nan_aware(actual, expected),
+                            "{backend} guest wave{guest_wave} IEEE={ieee} \
+                             ({a:08x}, {b:08x}, {c:08x}): got {actual:08x}, expected {expected:08x}",
+                        );
+                    });
+                }
+            }
+        }
+
+        #[test]
+        fn med3_ieee_follows_sgpr_mode_writes() {
+            let one = 1.0f32.to_bits();
+            let neg_one = (-1.0f32).to_bits();
+            let snan = 0x7F81_2345;
+            let neg_snan = 0xFF82_3456;
+            // s3 holds the requested bit. Exercise 0 -> 1 -> 0 on the same
+            // pipeline, then check that writes of 2 and 3 use only the low bit.
+            let samples = [
+                ([snan, neg_one, one, 0], neg_one),
+                ([snan, neg_one, one, 1], one),
+                ([snan, neg_one, one, 0], neg_one),
+                ([snan, neg_one, one, 2], neg_one),
+                ([snan, neg_one, one, 3], one),
+                ([neg_one, one, neg_snan, 0], neg_one),
+                ([neg_one, one, neg_snan, 1], 0xFFC2_3456),
+            ];
+            let inputs = samples.map(|(input, _)| input);
+            let [med3, sources] = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            // s_setreg_b32 hwreg(HW_REG_MODE, 9, 1), s3; s_nop 7.
+            let write_ieee = 0xB983_0241;
+            let wait = 0xBF80_0007;
+            let arithmetic = [write_ieee, wait, med3, sources];
+            // s_getreg_b32 s6, hwreg(HW_REG_MODE, 9, 1); v_mov_b32 v0, s6.
+            let read_ieee = [write_ieee, wait, 0xB906_0241, vop1(0x001, 0, sgpr(6))];
+
+            // These single-thread shaders require no physical wave size.
+            for (guest_wave, wave64) in [(32, false), (64, true)] {
+                let build = |body: &[u32]| with_float_bits(0, || build_cs_with(body, false, [1, 1, 1], wave64, true));
+                run_cases(&build(&arithmetic), &inputs, |backend, input, actual| {
+                    let &(_, expected) = samples.iter().find(|(bits, _)| *bits == input).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{backend} guest wave{guest_wave} MED3 inputs {input:08x?}: got {actual:08x}, expected {expected:08x}",
+                    );
+                });
+                run_cases(&build(&read_ieee), &inputs, |backend, input, actual| {
+                    assert_eq!(
+                        actual, input[3] & 1,
+                        "{backend} guest wave{guest_wave} MODE.IEEE read after writing s3={:08x}", input[3],
+                    );
+                });
+            }
+        }
+
+        #[test]
         fn med3_bit2_matches_baseline_for_all_permutations_and_edge_cases() {
             let single_cases: Vec<[u32; 4]> = EDGE_F32.iter().map(|&a| [a, 0, 0, 0]).collect();
             let configs: [(&str, u32, u32, [u32; 2]); 5] = [
@@ -1263,8 +1523,10 @@ mod gpu {
                 for ((_, b_res), (backend, f_res)) in base.iter().zip(fast.iter()) {
                     for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
                         if f32::from_bits(a).is_nan() {
-                            if (lo_bits & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 && *backend == "warp" {
-                                assert_eq!(g1 & 0x7FFF_FFFF, 0, "warp med3 {label} NaN input {a:#010x}: got {g1:#010x}");
+                            if (c1 & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 {
+                                // The clamp ends in FMin(-0.0, +0.0), whose zero sign DXIL leaves open:
+                                // WARP and hardware (RX 6950 XT: +0.0) may return either.
+                                assert_eq!(g1 & 0x7FFF_FFFF, 0, "{backend} med3 {label} NaN input {a:#010x}: got {g1:#010x}");
                             } else {
                                 // For med3(NaN, lo, hi), clamp yields lo (the non-NaN minimum), matching RDNA2.
                                 assert_eq!(
@@ -2098,6 +2360,44 @@ mod gpu {
             }
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
+    }
+
+    /// `v_cvt_f16_f32` (to nearest even) through the emitter, on the hardware adapter and
+    /// WARP: the conversion-free lowering (`lower.rs` `f16_bits_rne`) gives the bits of its
+    /// CPU model (which `rne_tests` holds to the bit path) for every f16 tie and its
+    /// neighbours over a stride of halves, both signs, the denormal, overflow and FTZ
+    /// edges, infinity and NaN payloads.
+    #[test]
+    fn f16_narrowing_to_nearest_even_matches_its_model_on_the_gpu() {
+        let mut inputs = vec![
+            0x0000_0000, 0x0000_0001, 0x007F_FFFF, 0x0080_0000, 0x3300_0000, 0x3300_0001,
+            0x3380_0000, 0x387F_E000, 0x387F_F000, 0x3880_0000, 0x3F80_0000, 0x477F_E000,
+            0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001,
+            0x7FC0_0000, 0x7FBF_E000, 0x7FFF_FFFF, 0x7FA0_2000,
+        ];
+        for h in (0u32..0x7C00).step_by(37).chain([0x3FF, 0x400, 0x7BFF]) {
+            // The f32 value of half h and the tie above it, with their f32 neighbours.
+            let v = if h < 0x400 {
+                (h as f32 * 2f32.powi(-24)).to_bits()
+            } else {
+                (h & 0x3FF | 0x400) << 13 & 0x7F_FFFF | ((h >> 10) + 112) << 23
+            };
+            let tie = ((f32::from_bits(v) as f64 + 2f64.powi(((h >> 10).max(1) as i32) - 26)) as f32).to_bits();
+            for b in [v, tie] {
+                inputs.extend([b.wrapping_sub(1), b, b + 1]);
+            }
+        }
+        let inputs: Vec<u32> = inputs.iter().flat_map(|&x| [x, x | 0x8000_0000]).collect();
+        let cases: Vec<[u32; 4]> = inputs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        let shader = build_valu_cs(&[vop1(0x0A, 0, vgpr(1))]);
+        let mut wrong = Vec::new();
+        run_cases(&shader, &cases, |label, [x, ..], got| {
+            let want = crate::emit::lower::f16_bits_rne_model(x, false);
+            if got & 0xFFFF != want && wrong.len() < 20 {
+                wrong.push(format!("{label}: {x:#010x} -> {:#06x}, want {want:#06x}", got & 0xFFFF));
+            }
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Reference CPU model of the console's f32 -> f16 conversion (RTZ or RTNE),
@@ -4315,5 +4615,87 @@ mod gpu {
                 "{label}: P4-4 partial-wave wave_wide(any=false) mismatch"
             );
         }
+    }
+
+    /// `v_readfirstlane_b32` after the guard's ballot is already cached (`s_bcnt1_i32_b64 vcc`
+    /// first, so the lowering takes the `wave64_ballots` hit, not the paired exchange): the
+    /// console lane of the first lane in EXEC, lane 0's value when EXEC is empty in both
+    /// 32-lane halves, in the other half's lane only when the lower half has none.
+    #[test]
+    fn p4_4_wave64_readfirstlane_cached_ballot_exec_halves() {
+        let _gpu_lock = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sop1 = |op: u32, sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(src0)
+        };
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        // `vcc` = `cmp` of s0 and v0; the count of vcc first (caches the ballot), then the
+        // first lane's v0 under that EXEC; result = first | count << 8.
+        let body = |cmp: u32| -> Vec<u32> {
+            vec![
+                vopc(cmp, 0, 0),              // v_cmp_?_u32 vcc, s0, v0
+                s_and_saveexec_vcc64(20),     // s_and_saveexec_b64 s[20:21], vcc
+                sop1(0x10, 23, 106),          // s_bcnt1_i32_b64 s23, vcc (fills the ballot cache)
+                vop1(0x002, 22, vgpr(0)),     // v_readfirstlane_b32 s22, v0 (cache hit)
+                sop1(0x04, 126, 20),          // s_mov_b64 exec, s[20:21]
+                sop2(0x1E, 23, 23, 128 + 8),  // s_lshl_b32 s23, s23, 8
+                sop2(0x10, 22, 22, 23),       // s_or_b32 s22, s22, s23
+                vop1(0x001, 0, sgpr(22)),     // v_mov_b32 v0, s22
+            ]
+        };
+        struct ResetWave32(Option<bool>);
+        impl Drop for ResetWave32 {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wave_reset = ResetWave32(lower::TEST_HOST_WAVE32.replace(Some(true)));
+        // s0 <= v0 (0xC3): lanes s0..63; s0 > v0 (0xC4): lanes 0..s0-1.
+        let ge = super::super::shader::recording(|| {
+            build_cs_with(&body(0xC3), false, [64, 1, 1], true, false)
+        })
+        .0;
+        let lt = super::super::shader::recording(|| {
+            build_cs_with(&body(0xC4), false, [64, 1, 1], true, false)
+        })
+        .0;
+        let ge_cases = [[10u32, 0, 0, 0], [40, 0, 0, 0], [64, 0, 0, 0]];
+        // both halves: lane 10, 54 lanes; upper half only: lane 40, 24 lanes; none: lane 0
+        let ge_expected = [10u32 | (54 << 8), 40 | (24 << 8), 0];
+        let lt_cases = [[20u32, 0, 0, 0], [0, 0, 0, 0], [64, 0, 0, 0]];
+        // lower half only: lane 0, 20 lanes; none: lane 0, 0 lanes; all: lane 0, 64 lanes
+        let lt_expected = [20u32 << 8, 0, 64 << 8];
+        let host = match device(false) {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let supports_wave32 = unsafe {
+            host.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    std::ptr::from_mut(&mut opts1).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                )
+                .is_ok()
+        } && opts1.WaveLaneCountMin <= 32
+            && opts1.WaveLaneCountMax >= 32;
+        if !supports_wave32 {
+            return;
+        }
+        let got = run(&host, &ge, &ge_cases, None).expect("cached readfirstlane, s0 <= v0");
+        assert_eq!(got, ge_expected, "cached-ballot readfirstlane, lanes s0..63");
+        let got = run(&host, &lt, &lt_cases, None).expect("cached readfirstlane, s0 > v0");
+        assert_eq!(got, lt_expected, "cached-ballot readfirstlane, lanes 0..s0");
     }
 }

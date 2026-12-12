@@ -151,6 +151,10 @@ pub(crate) struct Shader {
     /// Whether this compute shader is one of the ray-tracing structure builder's
     /// ([`of_builder`]), cached once on first pipeline creation.
     builder: OnceLock<bool>,
+    /// The original translation retained once if a replacement's PSO is refused.
+    unreplaced: OnceLock<Option<Translated>>,
+    /// The original quad-mask translation, when that variant needs the same fallback.
+    unreplaced_quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -204,6 +208,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 builder: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                unreplaced_quad: OnceLock::new(),
             })
         })
         .clone()
@@ -229,7 +235,7 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
     /// Binding plan derived from this translated shader, initialized lazily
     /// after any `shader_replace::apply` mutation and shared across pipelines.
-    plan: OnceLock<Arc<host::Plan>>,
+    pub(super) plan: OnceLock<Arc<host::Plan>>,
 }
 
 impl Translated {
@@ -242,7 +248,7 @@ impl Translated {
 
 impl Shader {
     #[cfg(test)]
-    pub(super) fn for_test(stage: &'static str, hash: &str) -> Self {
+    pub(super) fn stub_for_test(stage: &'static str, hash: &str) -> Self {
         Self {
             stage,
             hash: hash.to_owned(),
@@ -253,6 +259,8 @@ impl Shader {
             persisted: std::sync::atomic::AtomicBool::new(false),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
             builder: OnceLock::new(),
         }
     }
@@ -447,6 +455,61 @@ impl Shader {
         out
     }
 
+    /// The original translation without applying a shader replacement. Made once
+    /// per shader (and variant), shared by every pipeline that needs the fallback.
+    pub(crate) fn translate_unreplaced(&self, quad: bool) -> Option<&Translated> {
+        let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
+        timed(cell, || {
+            let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
+            let Some(container) = self.load_container_vec() else {
+                tracing::warn!(stage = self.stage, hash = %self.hash, "shader fallback translation: container bytes unavailable");
+                return None;
+            };
+            let done = translate(&container, quad);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    Some(t)
+                }
+                Err(error) => {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, %error, "shader fallback translation: does not translate");
+                    None
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        stage: &'static str,
+        hash: &str,
+        translated: Translated,
+        unreplaced: Option<Translated>,
+    ) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        let fallback = OnceLock::new();
+        if let Some(unreplaced) = unreplaced {
+            let _ = fallback.set(Some(unreplaced));
+        }
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container_len: 0,
+            #[cfg(feature = "diagnostics")]
+            entry_name: None,
+            container: Mutex::new(None),
+            persisted: std::sync::atomic::AtomicBool::new(false),
+            translated: cell,
+            quad: OnceLock::new(),
+            unreplaced: fallback,
+            unreplaced_quad: OnceLock::new(),
+            builder: OnceLock::new(),
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -551,11 +614,22 @@ fn depth_first(container: &[u8]) -> bool {
     })
 }
 
+fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
+    if fallback {
+        first.translate_unreplaced(false)
+    } else {
+        first.translated()
+    }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+/// nothing of the title's and stores nothing. On a replacement fallback,
+/// `fallback` makes its input signature from the same original translation
+/// that the first stage will use.
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let source = quad_mask_source(first, fallback)?;
+    let host = match larp_shader::emit::quad_mask_ps(&source.host.dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -576,7 +650,11 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
+        hash: format!(
+            "{}-quad-mask{}",
+            first.hash,
+            if fallback { "-fallback" } else { "" }
+        ),
         container_len: 0,
         #[cfg(feature = "diagnostics")]
         entry_name: None,
@@ -585,6 +663,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         builder: OnceLock::new(),
+        unreplaced: OnceLock::new(),
+        unreplaced_quad: OnceLock::new(),
     }))
 }
 
@@ -1193,6 +1273,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+mod catalog;
 mod created;
 pub(crate) mod host;
 mod known;
@@ -1220,6 +1301,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub use make::configure_preload_threads;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1237,6 +1319,12 @@ pub fn feed_watchdog_at(at: usize) {
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
+}
+
+/// When the title got its input, the hold above over
+/// (`make::input_given_at`); `None` before.
+pub fn input_given_at() -> Option<std::time::Instant> {
+    make::input_given_at()
 }
 
 /// Holds the calling title thread until every queued pipeline is made
@@ -1711,7 +1799,7 @@ mod stream_tests {
         for _ in 0..n_hashes {
             let v = black_box(&vs).to_vec();
             let p = black_box(&ps).to_vec();
-            let name = blobs::name("graphics", &root_blob, &[&v, &p], state);
+            let name = blobs::name("graphics", &root_blob, &super::samplers::Places::none(), &[&v, &p], state);
             old_hash_acc += name.len();
         }
         let old_hash = t4.elapsed();
@@ -1719,7 +1807,7 @@ mod stream_tests {
         let t5 = Instant::now();
         let mut new_hash_acc = 0usize;
         for _ in 0..n_hashes {
-            let name = blobs::name("graphics", &root_blob, &[black_box(&vs), black_box(&ps)], state);
+            let name = blobs::name("graphics", &root_blob, &super::samplers::Places::none(), &[black_box(&vs), black_box(&ps)], state);
             new_hash_acc += name.len();
         }
         let new_hash = t5.elapsed();

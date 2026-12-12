@@ -10,6 +10,9 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`Module::listing`] of the last module finished on this thread, after
+    /// its clean-up, for tests.
+    pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -297,6 +300,21 @@ static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// See [`TITLE_LIMIT`].
 pub fn set_view_title_limit(null_slot: u32) {
     TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a translated function returns from one block only
+/// (`bitcode::Module::single_return`): set under Wine, where vkd3d-proton's
+/// dxil-spirv reads the code. A native D3D12 driver gets the code as before.
+static SINGLE_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`SINGLE_RETURN`].
+pub fn set_single_return(on: bool) {
+    SINGLE_RETURN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`SINGLE_RETURN`].
+pub fn single_return() -> bool {
+    SINGLE_RETURN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// See [`TITLE_LIMIT`].
@@ -915,6 +933,11 @@ impl Shader {
                 }
             }
         }
+        #[cfg(test)]
+        LISTING.with(|l| l.replace(self.m.listing()));
+        let pixel = self.program_kind().1 == 0;
+        self.m
+            .join_exits(pixel && super::defer_pixel_discards(), single_return());
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1212,14 +1235,7 @@ impl Shader {
         let version = self.m.md_node(vec![Some(one), Some(six)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
-        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
-        let (name, kind) = match (self.threads, self.pixel) {
-            _ if self.mesh.is_some() => ("ms", 13u32),
-            _ if self.geometry.is_some() => ("gs", 2),
-            (Some(_), _) => ("cs", 5u32),
-            (None, true) => ("ps", 0),
-            (None, false) => ("vs", 1),
-        };
+        let (name, kind) = self.program_kind();
         let name = self.m.md_str(name);
         let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
@@ -1232,9 +1248,6 @@ impl Shader {
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
-        if kind == 0 && super::defer_pixel_discards() {
-            self.m.unify_pixel_discards();
-        }
         self.m.single_latches();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1314,6 +1327,18 @@ impl Shader {
         container::build(&parts)
     }
 
+    /// The program's kind as DXIL names and numbers it: 0 pixel, 1 vertex,
+    /// 2 geometry, 5 compute, 13 mesh.
+    fn program_kind(&self) -> (&'static str, u32) {
+        match (self.threads, self.pixel) {
+            _ if self.mesh.is_some() => ("ms", 13),
+            _ if self.geometry.is_some() => ("gs", 2),
+            (Some(_), _) => ("cs", 5),
+            (None, true) => ("ps", 0),
+            (None, false) => ("vs", 1),
+        }
+    }
+
     /// The user-data buffer's annotation carries its size, known only now.
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
@@ -1369,18 +1394,18 @@ mod tests {
     use super::*;
     use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
 
-    /// Pure decision table for `LARP_HEAP_FIRST_LANE`: on by default on Windows
-    /// AMD only, off on NVIDIA and under Wine, and explicitly overrideable.
+    /// Pure decision table for `LARP_HEAP_FIRST_LANE`: the rule with the AMD
+    /// Windows defaults off (the table) and on (after it); asked for, as asked.
     #[test]
     fn heap_first_lane_decision_table() {
         let cases = [
             // (is_amd, on_wine, env_override, expected)
-            (true, false, None, true),
+            (true, false, None, false),
             (true, true, None, false),
             (false, false, None, false),
             (false, true, None, false),
-            (true, false, Some(""), true),
-            (true, false, Some("  "), true),
+            (true, false, Some(""), false),
+            (true, false, Some("  "), false),
             (true, false, Some("0"), false),
             (true, false, Some(" 0 "), false),
             (true, true, Some("1"), true),
@@ -1390,10 +1415,37 @@ mod tests {
         ];
         for (is_amd, on_wine, override_val, expected) in cases {
             assert_eq!(
-                heap_first_lane_for(is_amd, on_wine, override_val),
+                heap_first_lane_for(
+                    false,
+                    is_amd,
+                    on_wine,
+                    larp_core::switch::asked_in(
+                        "LARP_HEAP_FIRST_LANE",
+                        override_val.map(std::ffi::OsStr::new)
+                    )
+                ),
                 expected,
                 "is_amd={is_amd} on_wine={on_wine} override={override_val:?}"
             );
+        }
+        // With the AMD Windows defaults on: on for an AMD host outside Wine
+        // only, and still as asked.
+        assert!(heap_first_lane_for(true, true, false, None));
+        assert!(!heap_first_lane_for(true, true, true, None));
+        assert!(!heap_first_lane_for(true, false, false, None));
+        assert!(!heap_first_lane_for(true, true, false, Some(false)));
+        // Read as larp_core reads them: each off word turns an on default
+        // off; an empty or another value keeps it.
+        let on_amd = |v: &str| {
+            let value = Some(std::ffi::OsStr::new(v));
+            let asked = larp_core::switch::asked_in("LARP_HEAP_FIRST_LANE", value);
+            heap_first_lane_for(true, true, false, asked)
+        };
+        for off in ["0", "off", "false", "no", " OFF ", "No\r\n"] {
+            assert!(!on_amd(off), "{off:?}");
+        }
+        for kept in ["", "  ", "2", "maybe"] {
+            assert!(on_amd(kept), "{kept:?}");
         }
     }
 

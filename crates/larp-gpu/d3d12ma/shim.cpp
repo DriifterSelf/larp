@@ -148,15 +148,12 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
     return false;
 }
 
-// A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
-// answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
-// `larp_d3d12ma_texture`'s, without the 4.
-static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
-                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
-    *texture = nullptr;
+// A piece of `info`'s size and alignment of a heap of the pool of targets (`target`), of the textures
+// on 4 KiB (`on_small`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4.
+static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, int target, BOOL grow,
+                        D3D12MA::Allocation** out, UINT32* how) {
+    *out = nullptr;
     *how = 0;
-    const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
     if (info->SizeInBytes > heaps->block) {
@@ -168,7 +165,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         if (SUCCEEDED(hr) && target && heaps->residency_priority) {
 #ifdef __ID3D12Device1_INTERFACE_DEFINED__
             ID3D12Device1* device1 = nullptr;
-            if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device1)))) {
+            ID3D12Heap* heap = piece->GetHeap();
+            if (heap && SUCCEEDED(heap->GetDevice(IID_PPV_ARGS(&device1)))) {
                 ID3D12Pageable* pageable = piece->GetHeap();
                 const D3D12_RESIDENCY_PRIORITY priority = D3D12_RESIDENCY_PRIORITY_HIGH;
                 device1->SetResidencyPriority(1, &pageable, &priority);
@@ -188,6 +186,20 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             *how = 1;
         }
     }
+    if (SUCCEEDED(hr)) *out = piece;
+    return hr;
+}
+
+// A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
+// answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
+// `larp_d3d12ma_texture`'s, without the 4.
+static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
+                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
+                     ID3D12Resource** texture, UINT32* how) {
+    *texture = nullptr;
+    const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    D3D12MA::Allocation* piece = nullptr;
+    HRESULT hr = allocate(heaps, info, on_small, target, grow, &piece, how);
     if (FAILED(hr)) return hr;
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
@@ -265,4 +277,38 @@ extern "C" UINT32 larp_d3d12ma_ready(Heaps* heaps, int which) {
 // for a card over its target). 1: let go.
 extern "C" UINT32 larp_d3d12ma_unready(Heaps* heaps, int which, UINT64 idle_ms) {
     return heaps->pools[which]->LarpDropReady(idle_ms);
+}
+
+// A piece of `size` bytes on `alignment` for a texture the caller places itself (the title's texture
+// objects, `larp_gpu::texheap::title_piece`): of the pool of targets (`target`), of the textures on
+// 4 KiB (`on_4k_pool`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4. The
+// heap is the piece's (no reference of the caller's). The caller gives the piece to the texture
+// (`larp_d3d12ma_attach`) or lets it go (`larp_d3d12ma_let_go`).
+extern "C" HRESULT larp_d3d12ma_piece(Heaps* heaps, UINT64 size, UINT64 alignment, int target, int on_4k_pool,
+                                         BOOL grow, D3D12MA::Allocation** piece, ID3D12Heap** heap, UINT64* offset,
+                                         UINT32* how) {
+    *heap = nullptr;
+    *offset = 0;
+    D3D12_RESOURCE_ALLOCATION_INFO info = {};
+    info.SizeInBytes = size;
+    info.Alignment = alignment;
+    HRESULT hr = allocate(heaps, &info, on_4k_pool != 0, target, grow, piece, how);
+    if (SUCCEEDED(hr)) {
+        *heap = (*piece)->GetHeap();
+        *offset = (*piece)->GetOffset();
+    }
+    return hr;
+}
+
+// `piece` becomes `texture`'s private data, given back when the host destroys the texture; the
+// caller's reference on the piece goes either way.
+extern "C" HRESULT larp_d3d12ma_attach(D3D12MA::Allocation* piece, ID3D12Resource* texture) {
+    const HRESULT hr = texture->SetPrivateDataInterface(PIECE, piece);
+    piece->Release();
+    return hr;
+}
+
+// A piece no texture took.
+extern "C" void larp_d3d12ma_let_go(D3D12MA::Allocation* piece) {
+    piece->Release();
 }

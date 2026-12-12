@@ -46,9 +46,7 @@ static LAST_TARGET: [Mutex<Option<Instant>>; 3] = [const { Mutex::new(None) }; 3
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_EVEN_PACING").ok().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
-        });
+        let on = larp_core::switch::on("LARP_EVEN_PACING");
         if on {
             tracing::info!(
                 "frame pacing: monotonic drift-free pacing active (LARP_EVEN_PACING=0 for legacy grid)"
